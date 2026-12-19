@@ -15,8 +15,24 @@ export interface ReputationData {
   updated_ledger: number;
 }
 
+/**
+ * Discriminated union for reputation score display.
+ *
+ * - { kind: "score"; value: number } — a confirmed numeric score, including zero.
+ *   Zero is a meaningful value (no activity yet) and must not be treated as
+ *   missing data (fixes #784).
+ * - { kind: "pending" }              — the request is still in-flight.
+ * - { kind: "unavailable" }          — the request failed or no address is set.
+ */
+export type ReputationScore =
+  | { kind: "score"; value: number }
+  | { kind: "pending" }
+  | { kind: "unavailable" };
+
 interface UseReputationResult {
   reputation: ReputationData | null;
+  /** Discriminated score so callers can distinguish zero from missing data. */
+  reputationScore: ReputationScore;
   isLoading: boolean;
   error: string | null;
   refetch: () => Promise<void>;
@@ -86,5 +102,15 @@ export function useReputation(address: string | null): UseReputationResult {
     return () => controller.abort();
   }, [fetchReputation]);
 
-  return { reputation, isLoading, error, refetch: () => fetchReputation() };
+  // Derive a discriminated score so the UI can distinguish:
+  //   • a confirmed zero  (score: 0  — valid, meaningful)
+  //   • a pending result  (request still in-flight)
+  //   • an unavailable result (error or no address)
+  const reputationScore: ReputationScore = isLoading
+    ? { kind: "pending" }
+    : reputation !== null
+      ? { kind: "score", value: reputation.score }
+      : { kind: "unavailable" };
+
+  return { reputation, reputationScore, isLoading, error, refetch: () => fetchReputation() };
 }
