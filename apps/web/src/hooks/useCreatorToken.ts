@@ -150,10 +150,21 @@ export function useCreatorToken(address: string | null): CreatorTokenState {
     return () => window.removeEventListener("linkora:creator-token-transfer", onTransfer);
   }, [address, token]);
 
+  /**
+   * Issue token and immediately invalidate the issuing creator's cached
+   * metadata (#783).
+   *
+   * An earlier empty getProfile lookup may have been cached by the SDK or
+   * an upstream layer. Calling refresh() after a confirmed issuance forces
+   * the hook to re-fetch only this creator's data, leaving all other
+   * creators' caches untouched.
+   */
   const mint = useCallback(
     async (amount: string): Promise<void> => {
       if (!token) throw new Error("No creator token linked to this wallet.");
       await clientRef.current!.mintCreatorToken(token, amount);
+      // Invalidate metadata for this creator only — re-fetch so the UI
+      // reflects the post-issuance state rather than a stale empty result.
       await refresh();
     },
     [refresh, token],
