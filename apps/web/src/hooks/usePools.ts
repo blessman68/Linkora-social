@@ -127,6 +127,11 @@ export function useAllPools() {
   const [error, setError] = useState<string | null>(null);
   const [isStale, setIsStale] = useState(false);
 
+  // Track the currently-selected pool by its stable identifier so that
+  // re-ordering (e.g. sort-by-balance after a refresh) does not silently
+  // move the selection to a different pool.
+  const [selectedPoolId, setSelectedPoolId] = useState<string | null>(null);
+
   const fetch = useCallback(async () => {
     setState("loading");
     setError(null);
@@ -135,6 +140,14 @@ export function useAllPools() {
       setPools(data);
       setState("success");
       setIsStale(false);
+
+      // If the previously-selected pool no longer appears in the refreshed
+      // list, clear the selection so the detail view does not show stale data.
+      setSelectedPoolId((prev) => {
+        if (prev === null) return null;
+        const stillExists = data.some((p) => p.pool_id === prev);
+        return stillExists ? prev : null;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load pools");
       setState("error");
@@ -149,7 +162,14 @@ export function useAllPools() {
     fetch();
   }, [fetch]);
 
-  return { pools, state, error, isStale, refresh: fetch };
+  const selectPool = useCallback((poolId: string | null) => {
+    setSelectedPoolId(poolId);
+  }, []);
+
+  // Derive the selected pool object from the stable identifier.
+  const selectedPool = pools.find((p) => p.pool_id === selectedPoolId) ?? null;
+
+  return { pools, state, error, isStale, refresh: fetch, selectedPoolId, selectedPool, selectPool };
 }
 
 export function usePool(poolId: string | null) {

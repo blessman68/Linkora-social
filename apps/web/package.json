@@ -52,7 +52,7 @@
     "prettier": "^3",
     "tailwindcss": "^4",
     "ts-jest": "^29.4.15",
-    "typescript": "^7",
+    "typescript": "^5.9.3",
     "wait-on": "^9.5.1"
   }
 }
