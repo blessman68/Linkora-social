@@ -48,6 +48,18 @@ The rest is unchanged: you still SHA-256 the message, still Ed25519-sign that 32
 digest, still base64 the signature, still send
 `StellarSig base64({address, timestamp, signature})`.
 
+### Who authorizes the request?
+
+| Actor | Where the address comes from | Responsibility |
+| --- | --- | --- |
+| Caller | The application making the HTTP request has no separate address field. | Selects the route and body, asks the signer for approval and sends the header. |
+| Signer | The selected keypair's public key, or the account selected in a wallet. | Signs the request. The same address goes into the message and header. |
+| Affected profile | Determined by the handler. Preferences use the verified signer. A target such as the followee in §4 comes from client input. | A target address alone conveys no permission to act as that account. |
+
+The [indexer router](../services/indexer/src/api/routes/notifications.ts)
+requires authorization by attaching [`requireStellarAuth`](../services/indexer/src/middleware/stellarAuth.ts).
+The middleware verifies the supplied signature. Only the client can prompt a wallet.
+
 ### Three things that will bite you
 
 **Sign the absolute path, including the mount prefix.** It is
@@ -61,9 +73,17 @@ reaching your signer.
 then feed that same variable to both the hash and the request body:
 
 ```ts
+// Use a demo account. This replaces preferences and disables web push.
+const path = "/api/notifications/preferences";
+const url = new URL(path, indexerOrigin);
+const payload = { preferences: { browserPushEnabled: false, newLikes: false } };
 const body = JSON.stringify(payload); // once
 const header = buildAuthHeader(keypair, { method: "POST", path, body });
-await fetch(url, { method: "POST", body, headers: { Authorization: header } });
+await fetch(url, {
+  method: "POST",
+  body,
+  headers: { Authorization: header, "Content-Type": "application/json" },
+});
 ```
 
 Calling `JSON.stringify(payload)` separately for the hash and for the request can produce
@@ -129,7 +149,7 @@ export function buildAuthHeader(
   const message = buildAuthMessage({
     method: req.method,
     canonicalPath: canonicalizeAuthPath(req.path),
-    address: keypair.publicKey(),
+    address: keypair.publicKey(), // signer, also the preferences owner in §2
     timestamp,
     bodyHash,
   });
@@ -166,6 +186,28 @@ string, SHA-256 it. What happens after that is not.
 ---
 
 ## 4. Verifying your implementation
+
+### Trace the preferences example
+
+1. **Approved.** The caller serialises the §2 body once. The §3 helper hashes
+   those bytes, builds the message with `POST`, the full path, the signer's
+   public key and fresh Unix milliseconds, then signs the digest.
+2. The indexer rebuilds the message from the received request and header.
+   After successful checks it sets `req.context.stellarAddress`. The handler
+   validates the body, saves preferences for that address and deregisters
+   its web token because browser push is off. Success returns `200 {"success":true}`.
+3. **Missing approval.** If the signer declines at step 1, stop before fetch.
+   If the caller sends the same JSON without the header, middleware returns
+   `400 INVALID_AUTH_HEADER` before the handler can write anything. A well-formed
+   fresh header with an invalid signature instead reaches `401 INVALID_SIGNATURE`.
+
+### Offline signing example
+
+Here `GDVE…ZA57` comes from the seeded signing key and `GBRP…OX2H` is the
+profile selected by the caller in the body. Only the first signs. This fixed
+timestamp and hypothetical POST are for local comparison only. The
+[follows router](../services/indexer/src/api/routes/follows.ts) exposes GET
+routes only, so no handler requests approval for this POST.
 
 Reproduce these values before pointing your client at a live server. The keypair is seeded
 with 32 bytes of `0x07`, so you can generate it locally.

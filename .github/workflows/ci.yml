@@ -7,6 +7,53 @@ on:
   pull_request:
 
 jobs:
+  workflow-lint:
+    name: Check workflow expressions and job dependencies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install actionlint 1.7.12
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Check dependency diagnostics against disposable workflows
+        run: |
+          fixture="$RUNNER_TEMP/dependency.yml"
+          cat > "$fixture" <<'YAML'
+          on: push
+          jobs:
+            build:
+              runs-on: ubuntu-latest
+              steps:
+                - run: echo build
+            deploy:
+              needs: missing_build
+              runs-on: ubuntu-latest
+              steps:
+                - run: echo deploy
+          YAML
+          if output=$(actionlint -no-color "$fixture" 2>&1); then
+            echo "Expected an unknown job diagnostic" >&2
+            exit 1
+          fi
+          echo "$output"
+          grep -q 'missing_build.*\[job-needs\]' <<< "$output"
+          sed -i 's/needs: missing_build/needs: build/' "$fixture"
+          actionlint "$fixture"
+          echo "Corrected dependency passed"
+
+      - name: Annotate workflow errors
+        run: |
+          echo "::add-matcher::.github/actionlint-matcher.json"
+          actionlint -no-color -shellcheck="" -pyflakes=""
+
   lockfile-check:
     name: Verify pnpm lockfile
     runs-on: ubuntu-latest
@@ -241,7 +288,7 @@ jobs:
 
       - name: Download WASM size baseline artifact
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: contract-wasm-sizes
           path: packages/contracts/wasm-size-baseline

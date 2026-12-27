@@ -7,7 +7,6 @@ import {
   View,
   Text,
   Pressable,
-  AppState,
 } from "react-native";
 import { useRouter } from "expo-router";
 import { PostCard, Post } from "../../components/PostCard";
@@ -16,7 +15,7 @@ import { EmptyState } from "../../components/states/EmptyState";
 import { ErrorState } from "../../components/states/ErrorState";
 import { useFeed } from "../../hooks/useFeed";
 import { useTheme } from "../../theme/useTheme";
-import { evictStaleCache } from "../../utils/db";
+import { useNetInfo } from "@react-native-community/netinfo";
 
 const SKELETON_COUNT = 4;
 
@@ -139,14 +138,16 @@ const bannerStyles = StyleSheet.create({
 export default function FeedScreen() {
   const router = useRouter();
   const { theme } = useTheme();
-  const { posts, loading, refreshing, loadingMore, error, loadMore, refresh } = useFeed();
+  const { isConnected, isInternetReachable } = useNetInfo();
+  const offline = isConnected === false || isInternetReachable === false;
+  const { posts, loading, refreshing, loadingMore, error, loadMore, refresh } = useFeed(offline);
 
   /** Wall-clock time of the most recent successful network sync. */
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
   /** True while the user-initiated retry is in-flight. */
   const [retrying, setRetrying] = useState(false);
   /** Whether the feed is currently in offline / cached-only mode. */
-  const isOffline = error !== null;
+  const isOffline = offline || error !== null;
 
   // Track whether the previous render had an error so we can stamp the refresh
   // time exactly when connectivity is restored.
@@ -177,20 +178,6 @@ export default function FeedScreen() {
     } finally {
       setRetrying(false);
     }
-  }, [refresh]);
-
-  useEffect(() => {
-    const subscription = AppState.addEventListener("change", (nextAppState) => {
-      if (nextAppState === "active") {
-        // Sync new posts from the network.
-        refresh();
-        // Evict posts older than 7 days or beyond the 100-row cap (TTL eviction).
-        evictStaleCache(86400 * 7, 100).catch((err) => console.warn("Cache eviction failed:", err));
-      }
-    });
-    return () => {
-      subscription.remove();
-    };
   }, [refresh]);
 
   const isInitialLoad = loading && posts.length === 0;

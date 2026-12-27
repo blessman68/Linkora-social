@@ -38,6 +38,8 @@ dependencies, and builds the contracts.
 
 ## Development Setup
 
+See the [Make target guide](docs/make-targets.md) for prerequisites, dry runs and side effects.
+
 ```bash
 # 1. Fork and clone
 git clone https://github.com/<your-handle>/Linkora-social.git
@@ -78,6 +80,8 @@ Rules:
 ---
 
 ## Commit Guidelines
+
+For maintainers, see [how the release script uses commits and changes files](docs/RELEASE_SCRIPT.md).
 
 We follow [Conventional Commits](https://www.conventionalcommits.org/):
 
@@ -355,3 +359,22 @@ test("clears profile suggestions when a later lookup fails", async ({ page }) =>
   await expect(suggestion).toBeHidden();
 });
 ```
+
+### Flaky-test detection in E2E CI
+
+Playwright writes a JSON runner report to
+`apps/web/playwright-report/test-results.json`, and
+[`scripts/e2e-flaky-summary.js`](scripts/e2e-flaky-summary.js) turns it into a
+job-summary table naming every test that passed only because a retry attempt
+succeeded, along with its project, spec file, and per-attempt outcomes. The
+summary step runs with `if: always()` and the script always exits 0, so it adds
+reporting without changing the runner exit status of the test step.
+
+To verify the detection end to end, dispatch the
+[frontend E2E workflow](.github/workflows/frontend-e2e.yml) with "Run
+flaky-detection fixtures" enabled. That sets `E2E_FLAKY_FIXTURES=1`, which
+unlocks [the fixture spec](apps/web/tests/e2e/flaky-detection-fixture.spec.ts)
+containing a clean pass, a flaky pass-on-retry, and a persistent failure. The
+expected result is a red job whose summary still lists the flaky fixture by
+name and project; the same summary on an ordinary green run reports no flaky
+tests. The fixtures stay skipped for pull-request runs and local runs.

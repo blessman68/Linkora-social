@@ -14,11 +14,17 @@ on:
         type: choice
         options:
           - production
+      rehearse:
+        description: "Run a disposable rehearsal without contacting production"
+        required: false
+        default: false
+        type: boolean
+      stop_during_verification:
+        description: "Stop a rehearsal during verification to test timing persistence"
+        required: false
+        default: false
+        type: boolean
 
-# Serialise deployments per environment.  Two runs that target the same
-# environment are queued; the second waits until the first completes.
-# Runs targeting different environments (should one be added) proceed
-# independently because their concurrency groups differ.
 concurrency:
   group: deploy-${{ github.event.inputs.environment || 'production' }}
   cancel-in-progress: false
@@ -39,14 +45,22 @@ jobs:
             exit 1
           fi
 
-  deploy:
-    name: Deploy to Production
+  preparation:
+    name: Preparation
     runs-on: ubuntu-latest
     needs: validate
-    environment:
-      name: production
-      url: https://linkora.xyz
+    outputs:
+      revision: ${{ steps.phase_start.outputs.revision }}
+      started_at: ${{ steps.phase_start.outputs.started_at }}
+      duration_seconds: ${{ steps.phase_end.outputs.duration_seconds }}
+      outcome: ${{ steps.phase_end.outputs.outcome }}
     steps:
+      - name: Start preparation timing
+        id: phase_start
+        run: |
+          echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+          echo "revision=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -68,24 +82,150 @@ jobs:
       - name: Run pre-deployment checks
         run: pnpm test
 
-      - name: Deploy to production
-        run: |
-          echo "Deploying to production..."
-          echo "Triggered by: ${{ github.actor }}"
-          echo "Commit: ${{ github.sha }}"
-          # Add your actual deployment steps here
-          # e.g. docker push, kubectl apply, etc.
+      - name: Finish preparation timing
+        id: phase_end
+        if: always()
         env:
+          STARTED_AT: ${{ steps.phase_start.outputs.started_at }}
+        run: |
+          end="$(date +%s)"
+          echo "duration_seconds=$((end - STARTED_AT))" >> "$GITHUB_OUTPUT"
+          echo "outcome=${{ job.status }}" >> "$GITHUB_OUTPUT"
+
+  rollout:
+    name: Rollout
+    runs-on: ubuntu-latest
+    needs: preparation
+    if: needs.preparation.result == 'success'
+    environment:
+      name: production
+      url: https://linkora.xyz
+    outputs:
+      revision: ${{ steps.phase_start.outputs.revision }}
+      started_at: ${{ steps.phase_start.outputs.started_at }}
+      duration_seconds: ${{ steps.phase_end.outputs.duration_seconds }}
+      outcome: ${{ steps.phase_end.outputs.outcome }}
+    steps:
+      - name: Start rollout timing
+        id: phase_start
+        run: |
+          echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+          echo "revision=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Rollout to production
+        env:
+          REHEARSE: ${{ github.event.inputs.rehearse }}
           ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
           TREASURY_ADDRESS: ${{ secrets.TREASURY_ADDRESS }}
-
-      - name: Create deployment summary
         run: |
+          if [ "$REHEARSE" = "true" ]; then
+            echo "Rehearsing production rollout..."
+            echo "Revision: ${GITHUB_SHA}"
+          else
+            echo "Deploying to production..."
+            echo "Triggered by: ${{ github.actor }}"
+            echo "Commit: ${GITHUB_SHA}"
+            # Add your actual deployment steps here
+            # e.g. docker push, kubectl apply, etc.
+          fi
+
+      - name: Finish rollout timing
+        id: phase_end
+        if: always()
+        env:
+          STARTED_AT: ${{ steps.phase_start.outputs.started_at }}
+        run: |
+          end="$(date +%s)"
+          echo "duration_seconds=$((end - STARTED_AT))" >> "$GITHUB_OUTPUT"
+          echo "outcome=${{ job.status }}" >> "$GITHUB_OUTPUT"
+
+  verification:
+    name: Verification
+    runs-on: ubuntu-latest
+    needs: rollout
+    if: needs.rollout.result == 'success'
+    outputs:
+      revision: ${{ steps.phase_start.outputs.revision }}
+      started_at: ${{ steps.phase_start.outputs.started_at }}
+      duration_seconds: ${{ steps.phase_end.outputs.duration_seconds }}
+      outcome: ${{ steps.phase_end.outputs.outcome }}
+    steps:
+      - name: Start verification timing
+        id: phase_start
+        run: |
+          echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+          echo "revision=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Stop rehearsal during verification
+        if: github.event.inputs.rehearse == 'true' && github.event.inputs.stop_during_verification == 'true'
+        run: |
+          echo "::error::Rehearsal stopped during verification"
+          exit 1
+
+      - name: Verify deployment
+        if: github.event.inputs.rehearse != 'true'
+        run: |
+          curl --fail --silent --show-error --retry 5 --retry-delay 10 \
+            --max-time 30 https://linkora.xyz/health
+
+      - name: Rehearse verification
+        if: github.event.inputs.rehearse == 'true' && github.event.inputs.stop_during_verification != 'true'
+        run: |
+          echo "Rehearsal verification complete"
+
+      - name: Finish verification timing
+        id: phase_end
+        if: always()
+        env:
+          STARTED_AT: ${{ steps.phase_start.outputs.started_at }}
+        run: |
+          end="$(date +%s)"
+          echo "duration_seconds=$((end - STARTED_AT))" >> "$GITHUB_OUTPUT"
+          echo "outcome=${{ job.status }}" >> "$GITHUB_OUTPUT"
+
+  summary:
+    name: Deployment Phase Summary
+    runs-on: ubuntu-latest
+    needs: [preparation, rollout, verification]
+    if: always()
+    steps:
+      - name: Record deployment phase timings
+        env:
+          REVISION: ${{ needs.preparation.outputs.revision || github.sha }}
+          PREPARATION_RESULT: ${{ needs.preparation.result }}
+          PREPARATION_DURATION: ${{ needs.preparation.outputs.duration_seconds }}
+          PREPARATION_OUTCOME: ${{ needs.preparation.outputs.outcome }}
+          ROLLOUT_RESULT: ${{ needs.rollout.result }}
+          ROLLOUT_DURATION: ${{ needs.rollout.outputs.duration_seconds }}
+          ROLLOUT_OUTCOME: ${{ needs.rollout.outputs.outcome }}
+          VERIFICATION_RESULT: ${{ needs.verification.result }}
+          VERIFICATION_DURATION: ${{ needs.verification.outputs.duration_seconds }}
+          VERIFICATION_OUTCOME: ${{ needs.verification.outputs.outcome }}
+        run: |
+          phase_row() {
+            phase="$1"
+            result="$2"
+            duration="$3"
+            outcome="$4"
+
+            if [ "$result" = "skipped" ]; then
+              printf '| %s | skipped | - | skipped |\n' "$phase"
+            elif [ -n "$duration" ]; then
+              printf '| %s | %s | %ss | %s |\n' "$phase" "$result" "$duration" "$outcome"
+            else
+              printf '| %s | %s | unavailable | %s |\n' "$phase" "$result" "$outcome"
+            fi
+          }
+
           {
-            echo "## Production Deployment"
+            echo "## Production Deployment Phases"
             echo ""
-            echo "- **Status**: Success ✅"
-            echo "- **Deployed by**: ${{ github.actor }}"
-            echo "- **Commit**: [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})"
-            echo "- **Timestamp**: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            echo "- **Revision**: \`${REVISION}\`"
+            echo "- **Triggered by**: ${{ github.actor }}"
+            echo ""
+            echo "| Phase | Job result | Duration | Outcome |"
+            echo "|---|---|---:|---|"
+            phase_row Preparation "$PREPARATION_RESULT" "$PREPARATION_DURATION" "$PREPARATION_OUTCOME"
+            phase_row Rollout "$ROLLOUT_RESULT" "$ROLLOUT_DURATION" "$ROLLOUT_OUTCOME"
+            phase_row Verification "$VERIFICATION_RESULT" "$VERIFICATION_DURATION" "$VERIFICATION_OUTCOME"
           } >> "$GITHUB_STEP_SUMMARY"

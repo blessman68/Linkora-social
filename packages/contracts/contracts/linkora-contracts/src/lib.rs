@@ -968,6 +968,31 @@ impl LinkoraContract {
         }
     }
 
+    /// Store bios separately so existing Profile records keep their encoding.
+    /// The configured byte limit applies only to new writes.
+    pub fn set_profile_bio(env: Env, user: Address, bio: String) {
+        Self::bump_instance(&env);
+        user.require_auth();
+        Self::require_not_paused(&env);
+        if Self::get_profile(env.clone(), user.clone()).is_none() {
+            panic!("profile does not exist");
+        }
+        let limit = Self::get_max_bio_len(env.clone());
+        validate_u32_range(&env, "bio length", bio.len(), 0, limit);
+        let key = (symbol_short!("BIO"), user);
+        env.storage().persistent().set(&key, &bio);
+        Self::bump(&env, &key);
+    }
+
+    /// Return the last accepted bio even if the limit has since decreased.
+    pub fn get_profile_bio(env: Env, user: Address) -> Option<String> {
+        Self::get_profile(env.clone(), user.clone())?;
+        let key = (symbol_short!("BIO"), user);
+        let bio = env.storage().persistent().get(&key)?;
+        Self::bump(&env, &key);
+        Some(bio)
+    }
+
     /// Returns the total number of unique addresses that have ever called `set_profile`,
     /// i.e. the number of profiles ever created. This counter is never decremented —
     /// updating an existing profile does not increment it again.
@@ -1008,6 +1033,9 @@ impl LinkoraContract {
             .persistent()
             .remove(&StorageKey::UsernameIndex(profile.username));
         env.storage().persistent().remove(&key);
+        env.storage()
+            .persistent()
+            .remove(&(symbol_short!("BIO"), user.clone()));
 
         let count: u64 = env
             .storage()

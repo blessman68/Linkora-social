@@ -1,6 +1,6 @@
-import { Stack, useRouter } from "expo-router";
+import { Stack } from "expo-router";
 import { useEffect } from "react";
-import { Linking, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 
 import { setupNotificationListeners } from "../notifications/notificationHandler";
 import { registerForPushNotificationsAsync } from "../notifications/registerForPushNotifications";
@@ -10,7 +10,6 @@ import { ToastProvider } from "../context/ToastContext";
 import { NetworkProvider } from "../context/NetworkContext";
 import { useNetwork } from "../hooks/useNetwork";
 import { useWallet } from "../hooks/useWallet";
-import { parseDeepLink } from "../utils/deepLinks";
 import { HeaderActions } from "./(tabs)/_layout";
 
 /**
@@ -25,42 +24,8 @@ import { HeaderActions } from "./(tabs)/_layout";
  * app-wide concerns and live here.
  */
 function RootNavigator() {
-  const router = useRouter();
   const { address, connected } = useWallet();
   const { isOffline } = useNetwork();
-
-  useEffect(() => {
-    let isMounted = true;
-
-    async function handleInitialUrl() {
-      let initialUrl: string | null = null;
-      try {
-        initialUrl = await Linking.getInitialURL();
-      } catch {
-        return;
-      }
-      if (isMounted && initialUrl) {
-        handleDeepLink(initialUrl);
-      }
-    }
-
-    function handleDeepLink(url: string) {
-      const deepLink = parseDeepLink(url);
-      if (!deepLink) return;
-      router.push(deepLink.path as Parameters<typeof router.push>[0]);
-    }
-
-    const subscription = Linking.addEventListener("url", ({ url }) => {
-      handleDeepLink(url);
-    });
-
-    handleInitialUrl();
-
-    return () => {
-      isMounted = false;
-      subscription.remove();
-    };
-  }, [router]);
 
   useEffect(() => setupNotificationListeners(), []);
 

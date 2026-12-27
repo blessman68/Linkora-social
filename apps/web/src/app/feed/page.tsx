@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import Link from "next/link";
+import { EmptyFeedState } from "@/components/EmptyFeedState";
 import { useWallet } from "@/hooks/useWallet";
 import { PostCard, PostCardSkeleton, type Post } from "@/components/PostCard";
 import { FeedSkeleton } from "@/components/FeedSkeleton";
@@ -30,6 +30,35 @@ const networkPassphrase =
   process.env.NEXT_PUBLIC_NETWORK_PASSPHRASE || "Test SDF Network ; September 2015";
 const indexerUrl = process.env.NEXT_PUBLIC_INDEXER_URL || "http://localhost:3001";
 const PAGE_SIZE = 10;
+
+function postTime(post: Post & { created_ledger?: number }) {
+  const raw = post.created_ledger ?? post.created_at ?? post.timestamp ?? 0;
+  return Number.isFinite(Number(raw)) ? Number(raw) : Date.parse(String(raw)) / 1000;
+}
+
+async function fetchPosts(cursor: number | null, author?: string) {
+  const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
+  if (cursor !== null) query.set("cursor", String(cursor));
+  if (author) query.set("author", author);
+  const response = await fetch(`${indexerUrl}/api/posts?${query}`);
+  if (!response.ok) throw new Error("Failed to fetch posts");
+  const data = await response.json();
+  return { posts: (data.posts ?? []) as Post[], more: Boolean(data.has_more) };
+}
+
+async function fetchFollowing(address: string | null, cursor: number | null) {
+  if (!address) return { posts: [], more: false, empty: true };
+  const response = await fetch(`${indexerUrl}/api/follows/${address}/following?limit=100`);
+  if (!response.ok) throw new Error("Failed to fetch following graph");
+  const authors: string[] = (await response.json()).following ?? [];
+  const pages = await Promise.all(authors.map((author) => fetchPosts(cursor, author)));
+  const all = pages.flatMap((page) => page.posts).sort((a, b) => postTime(b) - postTime(a));
+  return {
+    posts: all.slice(0, PAGE_SIZE),
+    more: all.length > PAGE_SIZE || pages.some((page) => page.more),
+    empty: authors.length === 0,
+  };
+}
 
 /* ────────────────────────────────────────────────────────────────────────── */
 /*  Interactive Post Wrapper to bind Optimistic Updates                     */
@@ -185,8 +214,10 @@ export default function FeedPage() {
 
   /* ── Fetch Posts Logic ──────────────────────────────────────────────── */
 
+  const latestRequest = useRef(0);
   const fetchExploreFeed = useCallback(
-    async (cursorParam: number | null, append = false) => {
+    async (cursorParam: number | null, previous: Post[] | undefined, request: number) => {
+      const append = previous !== undefined;
       try {
         if (!append) setLoading(true);
         else setLoadingMore(true);
@@ -196,28 +227,33 @@ export default function FeedPage() {
         if (!res.ok) throw new Error("Failed to fetch explore posts");
 
         const data = await res.json();
+        if (request !== latestRequest.current) return;
         const fetchedPosts: Post[] = data.posts ?? [];
 
         setPosts((prev) => (append ? [...prev, ...fetchedPosts] : fetchedPosts));
         setHasMore(data.has_more ?? false);
 
-        const newPosts = append ? [...posts, ...fetchedPosts] : fetchedPosts;
+        const newPosts = append ? [...previous, ...fetchedPosts] : fetchedPosts;
         persistFeed({ posts: newPosts, cursor: cursorParam, hasMore: data.has_more ?? false });
 
         // Reconcile optimistic state against the fresh server response (#1203)
         OptimisticStore.reconcileFeed(currentUserAddress, newPosts);
       } catch (err) {
+        if (request !== latestRequest.current) return;
         setError(err instanceof Error ? err.message : "An error occurred");
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (request === latestRequest.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
-    [posts, persistFeed, currentUserAddress]
+    [persistFeed, currentUserAddress]
   );
 
   const fetchFollowingFeed = useCallback(
-    async (cursorParam: number | null, append = false) => {
+    async (cursorParam: number | null, previous: Post[] | undefined, request: number) => {
+      const append = previous !== undefined;
       if (!currentUserAddress) {
         setPosts([]);
         setLoading(false);
@@ -234,7 +270,9 @@ export default function FeedPage() {
         );
         if (!followingRes.ok) throw new Error("Failed to fetch following graph");
         const followingData = await followingRes.json();
-        const followingList: string[] = followingData.following ?? [];
+        if (request !== latestRequest.current) return;
+        if (!Array.isArray(followingData.following)) throw new Error("Invalid following list");
+        const followingList: string[] = followingData.following;
 
         if (followingList.length === 0) {
           setPosts([]);
@@ -242,9 +280,6 @@ export default function FeedPage() {
           setFollowsNobody(true);
           setLoading(false);
           setLoadingMore(false);
-          // No visible posts — prune all optimistic entries (#1203)
-          OptimisticStore.reconcileFeed(currentUserAddress, []);
-          return;
         }
         setFollowsNobody(false);
 
@@ -254,12 +289,14 @@ export default function FeedPage() {
           const postsRes = await fetch(
             `${indexerUrl}/api/posts?author=${addr}&limit=10${cursorQuery}`
           );
-          if (!postsRes.ok) return [];
+          if (!postsRes.ok) throw new Error("Failed to load followed posts");
           const d = await postsRes.json();
-          return d.posts ?? [];
+          if (!Array.isArray(d.posts)) throw new Error("Invalid posts response");
+          return d.posts;
         });
 
         const allFetchedNested = await Promise.all(postsPromises);
+        if (request !== latestRequest.current) return;
         const allFetchedPosts: Post[] = allFetchedNested.flat();
 
         // Sort chronological descending
@@ -270,9 +307,9 @@ export default function FeedPage() {
         });
 
         // For following tab, we use client-side pagination with cursor
-        const startIdx = append ? posts.length : 0;
+        const startIdx = previous?.length ?? 0;
         const paginated = allFetchedPosts.slice(startIdx, startIdx + PAGE_SIZE);
-        const newPosts = append ? [...posts, ...paginated] : paginated;
+        const newPosts = append ? [...previous, ...paginated] : paginated;
         setPosts((prev) => (append ? [...prev, ...paginated] : paginated));
         setHasMore(startIdx + paginated.length < allFetchedPosts.length);
         persistFeed({
@@ -284,25 +321,29 @@ export default function FeedPage() {
         // Reconcile optimistic state against the fresh server response (#1203)
         OptimisticStore.reconcileFeed(currentUserAddress, newPosts);
       } catch (err) {
+        if (request !== latestRequest.current) return;
         setError(err instanceof Error ? err.message : "An error occurred");
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (request === latestRequest.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
-    [currentUserAddress, posts, persistFeed] as const
+    [currentUserAddress, persistFeed] as const
   );
 
   const loadFeed = useCallback(
-    (cursorParam: number | null, append = false) => {
+    (cursorParam: number | null, previous?: Post[]) => {
+      const request = ++latestRequest.current;
       setError(null);
       if (activeTab === "following") {
-        fetchFollowingFeed(cursorParam, append);
+        fetchFollowingFeed(cursorParam, previous, request);
       } else {
-        fetchExploreFeed(cursorParam, append);
+        fetchExploreFeed(cursorParam, previous, request);
       }
     },
-    [activeTab, fetchExploreFeed, fetchFollowingFeed]
+    [activeTab, currentUserAddress]
   );
 
   // Initial load and tab switching — restore from cache when offline or on mount
@@ -311,6 +352,11 @@ export default function FeedPage() {
     setHasNewPosts(false);
     setFollowsNobody(false);
 
+    request.current++;
+    appending.current = false;
+    setFailedCursor(null);
+    setError(null);
+    setLoadingMore(false);
     const cached = getCache();
     if (cached && cached.posts.length > 0 && isOffline) {
       setPosts(cached.posts);
@@ -322,22 +368,31 @@ export default function FeedPage() {
       return;
     }
 
-    loadFeed(null, false);
+    loadFeed(null);
   }, [activeTab, loadFeed, isOffline, getCache, setServedFromCache, restoreScroll]);
 
   // Persist scroll position on scroll
   useEffect(() => {
-    if (posts.length === 0) return;
+    if (loading || error || posts.length === 0) return;
     const persistTimer = setTimeout(() => {
       persistFeed({ posts, cursor, hasMore });
     }, 300);
     return () => clearTimeout(persistTimer);
-  }, [posts, cursor, hasMore, persistFeed]);
+  }, [loading, error, posts, cursor, hasMore, persistFeed]);
 
   // Infinite Scroll Sentinel
   const sentinelRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (loading || loadingMore || !hasMore) return;
+    if (
+      loading ||
+      loadingMore ||
+      error ||
+      failedCursor !== null ||
+      isOffline ||
+      !hasMore ||
+      cursor === null
+    )
+      return;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -348,7 +403,7 @@ export default function FeedPage() {
             ? Number(oldestPost.created_at ?? oldestPost.timestamp ?? 0)
             : null;
           setCursor(nextCursor);
-          loadFeed(nextCursor, true);
+          loadFeed(nextCursor, posts);
         }
       },
       { rootMargin: "150px" }
@@ -359,7 +414,7 @@ export default function FeedPage() {
     return () => {
       if (el) observer.unobserve(el);
     };
-  }, [loading, loadingMore, hasMore, posts, loadFeed]);
+  }, [loading, loadingMore, error, failedCursor, isOffline, hasMore, cursor, loadFeed]);
 
   // Scroll to Top FAB
   useEffect(() => {
@@ -452,7 +507,7 @@ export default function FeedPage() {
   const handleRefreshFeed = () => {
     setCursor(null);
     setHasNewPosts(false);
-    loadFeed(null, false);
+    loadFeed(null);
   };
 
   /* ── Tipping Form Submission ────────────────────────────────────────── */
@@ -472,6 +527,11 @@ export default function FeedPage() {
     e.preventDefault();
     if (!tippingPost || !currentUserAddress) return;
 
+    // Snapshot the recipient post at submission time so that navigating away
+    // (which would mutate tippingPost) cannot redirect the optimistic balance
+    // update to a different creator.
+    const submittedPost = tippingPost;
+
     // Validate inputs
     const errors: { token?: string; amount?: string } = {};
     const addrResult = validateStellarAddress(tipToken);
@@ -487,8 +547,8 @@ export default function FeedPage() {
 
     setTipSubmitting(true);
     const amountVal = parseFloat(tipAmount);
-    const postTipKey = String(tippingPost.id);
-    const currentTipTotal = Number(tippingPost.tip_total ?? 0);
+    const postTipKey = String(submittedPost.id);
+    const currentTipTotal = Number(submittedPost.tip_total ?? 0);
 
     try {
       // Build, sign, and submit the transaction
@@ -496,7 +556,7 @@ export default function FeedPage() {
         "tip",
         [
           Address.fromString(currentUserAddress).toScVal(),
-          nativeToScVal(Number(tippingPost.id), { type: "u64" }),
+          nativeToScVal(Number(submittedPost.id), { type: "u64" }),
           Address.fromString(tipToken.trim()).toScVal(),
           nativeToScVal(BigInt(Math.floor(amountVal * 10_000_000)), { type: "i128" }),
         ],
@@ -508,7 +568,8 @@ export default function FeedPage() {
         }
       );
 
-      // Apply optimistic update only after successful transaction
+      // Apply optimistic update only after successful transaction, scoped to
+      // the originally selected post regardless of current navigation state.
       const nextTipTotal = currentTipTotal + amountVal;
       OptimisticStore.setTipState(postTipKey, { tipTotal: nextTipTotal });
 
@@ -616,13 +677,20 @@ export default function FeedPage() {
                     className="bg-red-950/40 border border-red-800 text-red-200 px-4 py-3 rounded-xl mb-4 text-sm"
                     role="alert"
                   >
-                    ⚠️ {error}
+                    ⚠️ {error}{" "}
+                    <button type="button" onClick={handleRefreshFeed}>
+                      Retry
+                    </button>
                   </div>
                 )}
 
                 {/* Skeletons on initial load — count matches PAGE_SIZE to prevent CLS */}
                 {loading ? (
                   <FeedSkeleton count={PAGE_SIZE} />
+                ) : error && posts.length === 0 ? null : posts.length === 0 &&
+                  activeTab === "following" &&
+                  followsNobody ? (
+                  <EmptyFeedState variant="following" />
                 ) : posts.length === 0 ? (
                   /* Empty state */
                   <div className="space-y-4">
@@ -643,84 +711,35 @@ export default function FeedPage() {
                       </div>
                     </div>
                     <div className="rounded-2xl border border-[var(--border)] bg-[var(--muted)]/50 p-12 text-center">
-                      {activeTab === "following" && followsNobody ? (
-                        <>
-                          <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[var(--bg-tertiary)]">
-                            <svg
-                              className="w-8 h-8 text-[var(--text-muted)]"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              strokeWidth={1.5}
-                              stroke="currentColor"
-                              aria-hidden="true"
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M15 19.128a9.38 9.38 0 002.625.372 9.337 9.337 0 004.121-.952 4.125 4.125 0 00-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 018.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0111.964-3.07M12 6.375a3.375 3.375 0 11-6.75 0 3.375 3.375 0 016.75 0zm8.25 2.25a2.625 2.625 0 11-5.25 0 2.625 2.625 0 015.25 0z"
-                              />
-                            </svg>
-                          </div>
-                          <h2 className="text-lg font-bold mb-1">
-                            You&apos;re not following anyone yet
-                          </h2>
-                          <p className="text-[var(--text-muted)] text-sm mb-6 max-w-xs mx-auto">
-                            Follow creators you like to see their latest posts in your feed.
-                          </p>
-                          <Link
-                            href="/explore"
-                            className="inline-flex items-center gap-2 bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm px-5 py-2.5 rounded-xl transition-all shadow-md"
-                          >
-                            Find people to follow
-                            <svg
-                              className="w-4 h-4"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              strokeWidth={2}
-                              stroke="currentColor"
-                              aria-hidden="true"
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M13.5 4.5L21 12m0 0l-7.5 7.5M21 12H3"
-                              />
-                            </svg>
-                          </Link>
-                        </>
-                      ) : (
-                        <>
-                          <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[var(--bg-tertiary)]">
-                            <svg
-                              className="w-8 h-8 text-[var(--text-muted)]"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              strokeWidth={1.5}
-                              stroke="currentColor"
-                              aria-hidden="true"
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M12 7.5h1.5m-1.5 3h1.5m-7.5 3h7.5m-7.5 3h7.5m3-9h3.375c.621 0 1.125.504 1.125 1.125V18a2.25 2.25 0 01-2.25 2.25M16.5 7.5V18a2.25 2.25 0 002.25 2.25M16.5 7.5V4.875c0-.621-.504-1.125-1.125-1.125H4.125C3.504 3.75 3 4.254 3 4.875V18a2.25 2.25 0 002.25 2.25h13.5M6 7.5h3v3H6v-3z"
-                              />
-                            </svg>
-                          </div>
-                          <h2 className="text-lg font-bold mb-1">No posts found</h2>
-                          <p className="text-[var(--text-muted)] text-sm mb-6">
-                            {activeTab === "following"
-                              ? "Accounts you follow haven't posted yet."
-                              : "Be the first one to share something with the community!"}
-                          </p>
-                          {activeTab === "following" && (
-                            <button
-                              onClick={() => setActiveTab("explore")}
-                              className="text-violet-400 hover:text-violet-300 font-semibold text-sm transition-colors"
-                            >
-                              Explore creators instead →
-                            </button>
-                          )}
-                        </>
+                      <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[var(--bg-tertiary)]">
+                        <svg
+                          className="w-8 h-8 text-[var(--text-muted)]"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          strokeWidth={1.5}
+                          stroke="currentColor"
+                          aria-hidden="true"
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M12 7.5h1.5m-1.5 3h1.5m-7.5 3h7.5m-7.5 3h7.5m3-9h3.375c.621 0 1.125.504 1.125 1.125V18a2.25 2.25 0 01-2.25 2.25M16.5 7.5V18a2.25 2.25 0 002.25 2.25M16.5 7.5V4.875c0-.621-.504-1.125-1.125-1.125H4.125C3.504 3.75 3 4.254 3 4.875V18a2.25 2.25 0 002.25 2.25h13.5M6 7.5h3v3H6v-3z"
+                          />
+                        </svg>
+                      </div>
+                      <h2 className="text-lg font-bold mb-1">No posts found</h2>
+                      <p className="text-[var(--text-muted)] text-sm mb-6">
+                        {activeTab === "following"
+                          ? "Accounts you follow haven't posted yet."
+                          : "Be the first one to share something with the community!"}
+                      </p>
+                      {activeTab === "following" && (
+                        <button
+                          onClick={() => setActiveTab("explore")}
+                          className="text-violet-400 hover:text-violet-300 font-semibold text-sm transition-colors"
+                        >
+                          Explore creators instead →
+                        </button>
                       )}
                     </div>
                   </div>
@@ -755,7 +774,19 @@ export default function FeedPage() {
                     )}
 
                     {/* Infinite Scroll Sentinel / Loading More */}
-                    {hasMore && (
+                    {failedCursor !== null && (
+                      <div role="alert" className="py-6 text-center">
+                        Could not load more posts.{" "}
+                        <button
+                          type="button"
+                          className="underline"
+                          onClick={() => loadFeed(failedCursor, true)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    )}
+                    {hasMore && failedCursor === null && (
                       <div ref={sentinelRef} className="py-6 text-center">
                         {loadingMore ? (
                           <div className="flex items-center justify-center gap-2">

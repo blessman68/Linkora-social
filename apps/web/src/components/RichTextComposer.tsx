@@ -12,7 +12,7 @@ interface User {
   avatar?: string;
 }
 
-interface PollOption {
+export interface PollOption {
   id: string;
   text: string;
 }
@@ -25,7 +25,8 @@ interface Attachment {
 }
 
 interface RichTextComposerProps {
-  onSubmit: (content: string, attachments?: File[], poll?: PollOption[]) => void;
+  /** Return false to keep the draft available for retry. */
+  onSubmit: (content: string, attachments?: File[], poll?: PollOption[]) => void | Promise<void | boolean>;
   onCancel?: () => void;
   placeholder?: string;
   disabled?: boolean;
@@ -53,6 +54,7 @@ export function RichTextComposer({
     { id: "2", text: "" },
   ]);
   const [showPreview, setShowPreview] = useState(false);
+  const submitting = useRef(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
@@ -271,18 +273,20 @@ export function RichTextComposer({
 
   // Handle submit
   const handleSubmit = useCallback(async () => {
-    if (isDisabled) return;
+    if (isDisabled || submitting.current) return;
+    submitting.current = true;
 
     setIsSubmitting(true);
     try {
       const pollData = showPoll
         ? pollOptions.filter((opt) => opt.text.trim().length > 0)
         : undefined;
-      await onSubmit(
+      const accepted = await onSubmit(
         content,
-        attachments.length > 0 ? attachments.map((item) => item.file) : undefined,
+        attachments.length > 0 ? attachments : undefined,
         pollData
       );
+      if (accepted === false) return;
 
       // Reset form
       setContent("");
@@ -295,6 +299,7 @@ export function RichTextComposer({
       ]);
       setShowPreview(false);
     } finally {
+      submitting.current = false;
       setIsSubmitting(false);
     }
   }, [isDisabled, content, attachments, showPoll, pollOptions, onSubmit]);

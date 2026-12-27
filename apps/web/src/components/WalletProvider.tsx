@@ -48,6 +48,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     localStorage.setItem(LS_KEY, pub);
     localStorage.setItem(LS_PUBLIC_KEY, pub);
     if (net) localStorage.setItem(LS_NETWORK_KEY, net);
+    else localStorage.removeItem(LS_NETWORK_KEY);
   }, []);
 
   // Rehydrate from localStorage on mount, then verify Freighter still agrees
@@ -59,6 +60,16 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       setNetwork(savedNetwork);
     }
 
+    let verifying = true;
+    const syncWallet = (event: StorageEvent) => {
+      if (event.key !== null && ![LS_KEY, LS_PUBLIC_KEY, LS_NETWORK_KEY].includes(event.key))
+        return;
+      verifying = false;
+      setAddress(localStorage.getItem(LS_KEY) ?? localStorage.getItem(LS_PUBLIC_KEY));
+      setNetwork(localStorage.getItem(LS_NETWORK_KEY));
+    };
+    window.addEventListener("storage", syncWallet);
+
     // Silently verify the saved session is still valid
     (async () => {
       try {
@@ -68,7 +79,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const [pub, net] = await Promise.all([getPublicKey(), getNetwork()]);
-        if (pub) {
+        if (verifying && pub && localStorage.getItem(LS_KEY) === savedAddress) {
           persistWallet(readFreighterPublicKey(pub), net ?? null);
         }
       } catch {
@@ -76,6 +87,10 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         // show the "install" prompt rather than silently wiping the address.
       }
     })();
+    return () => {
+      verifying = false;
+      window.removeEventListener("storage", syncWallet);
+    };
   }, [persistWallet]);
 
   const connect = useCallback(async () => {

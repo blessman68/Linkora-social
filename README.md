@@ -111,9 +111,11 @@ schema snapshot after an intentional change.
 | ---------------------------------------------------------------- | --------------------------------------------------------- |
 | [Contract API Reference](./docs/CONTRACT_API.md)                 | Full function reference, storage layout, and event schema |
 | [System Architecture](./docs/ARCHITECTURE.md)                    | Component overview and data flows                         |
+| [Composer drafts](./docs/COMPOSER_DRAFTS.md)                     | Saving, restoring and clearing unfinished web posts       |
 | [Design System](./docs/design/README.md)                         | UI/UX specifications and brand identity                   |
 | [Mobile UI Spec](./docs/design/MOBILE_SPEC.md)                   | Screen inventory, components, tokens, accessibility       |
 | [Mobile Developer Guide](./docs/mobile/DEVELOPER_GUIDE.md)       | Expo setup, simulators, EAS builds                        |
+| [Web keyboard navigation](./docs/KEYBOARD_NAVIGATION.md)         | Shortcuts by route and keyboard-only help                 |
 | [Indexer Design](./docs/indexer/INDEXER_DESIGN.md)               | Event indexing strategy and search API                    |
 | [Indexer Migrations](./services/indexer/migrations/README.md)    | Migration rules, reversibility policy, and testing        |
 | [Mini Apps Developer Guide](./docs/mini-apps/DEVELOPER_GUIDE.md) | Build and submit a Linkora mini app                       |

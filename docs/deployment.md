@@ -148,6 +148,8 @@ deployment then reports `rateLimiter: { store: "memory", shared: false }` on
 
 ## 3. Database Migration Steps
 
+See [Reading migration summaries](migration-summary.md) for annotated CI output.
+
 ### Indexer
 
 The indexer uses plain SQL migrations in `services/indexer/migrations/`, numbered `001_` through `011_`. Apply them in order:
@@ -1028,6 +1030,8 @@ Apply the same `infra/nginx/nginx.conf` in staging and production. In a Kubernet
 ---
 
 ## 8. Monitoring and Alerting
+
+Follow [Local monitoring](local-monitoring.md) to trace one HTTP request into Grafana.
 
 All services emit structured JSON logs via [pino](https://getpino.io). Each log line includes a `service` field for easy filtering.
 

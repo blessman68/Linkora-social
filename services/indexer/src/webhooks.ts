@@ -98,6 +98,7 @@ function postSignedWebhook(
   url: URL,
   address: string,
   deliveryId: string,
+  attempt: number,
   eventType: string,
   secret: string,
   body: string
@@ -119,6 +120,7 @@ function postSignedWebhook(
           "Content-Length": Buffer.byteLength(body),
           "X-Linkora-Event": eventType,
           "X-Linkora-Delivery": deliveryId,
+          "X-Linkora-Attempt": String(attempt),
           "X-Linkora-Timestamp": timestamp,
           "X-Linkora-Signature": `sha256=${signature}`,
         },
@@ -316,6 +318,7 @@ export class WebhookDispatcher {
         url,
         address,
         delivery.id,
+        delivery.attempts,
         delivery.event_type,
         delivery.secret,
         body

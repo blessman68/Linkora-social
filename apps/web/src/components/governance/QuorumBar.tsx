@@ -111,6 +111,7 @@ export function QuorumBar({
   const quorumMet = numQuorum > 0 && totalVotes >= numQuorum;
 
   const ariaLabel = [
+    `Participation: ${totalVotes.toLocaleString()} votes`,
     `Votes for: ${numFor.toLocaleString()}`,
     `Votes against: ${numAgainst.toLocaleString()}`,
     numQuorum > 0
@@ -122,6 +123,7 @@ export function QuorumBar({
 
   return (
     <div className={className}>
+      <p className="mb-2 text-sm">Participation: {totalVotes.toLocaleString()} votes · Required quorum: {numQuorum.toLocaleString()}</p>
       {/* ── Segmented bar ──────────────────────────────────────────────── */}
       <div
         role="progressbar"

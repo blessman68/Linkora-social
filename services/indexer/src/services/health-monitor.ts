@@ -23,6 +23,7 @@
  *                          a single-replica deployment is still correct.
  */
 
+import { schemaMismatch } from "../schema-version";
 import { Pool } from "pg";
 import type { RateLimitStoreStatus } from "@linkora/types/src/rate-limit-env";
 import type { BackfillCoordinator, BackfillStatus, BackfillProgress } from "./backfill-coordinator";
@@ -31,6 +32,10 @@ import { getRateLimitStoreStatus } from "../middleware/rateLimit";
 export interface DependencyCheck {
   status: "up" | "down";
   latencyMs: number;
+}
+
+interface DatabaseCheck extends DependencyCheck {
+  reason?: "unsupported_schema" | "database_unreachable";
 }
 
 export interface EventStreamCheck {
@@ -64,7 +69,7 @@ export interface ReadinessResult {
    */
   degraded: boolean;
   checks: {
-    database: DependencyCheck;
+    database: DatabaseCheck;
     stellar_rpc: DependencyCheck;
     event_stream: EventStreamCheck;
     backfill: BackfillHealthCheck;
@@ -120,13 +125,15 @@ export class HealthMonitor {
     return this.startedAt;
   }
 
-  private async checkDatabase(): Promise<DependencyCheck> {
+  private async checkDatabase(): Promise<DatabaseCheck> {
     const start = Date.now();
     try {
-      await this.db.query("SELECT 1");
+      if (await schemaMismatch(this.db)) {
+        return { status: "down", reason: "unsupported_schema", latencyMs: Date.now() - start };
+      }
       return { status: "up", latencyMs: Date.now() - start };
     } catch {
-      return { status: "down", latencyMs: Date.now() - start };
+      return { status: "down", reason: "database_unreachable", latencyMs: Date.now() - start };
     }
   }
 

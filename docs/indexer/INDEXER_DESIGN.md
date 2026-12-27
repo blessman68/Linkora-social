@@ -8,6 +8,8 @@ entries and duplicate URLs are ignored during startup. Each polling cycle reads
 the local root, requests each peer's root for the same ledger, and counts fresh
 disagreements toward `DIVERGENCE_THRESHOLD`.
 
+See [Reproduce a state root](./STATE_ROOT_FIXTURES.md) before comparing a peer with a local scan.
+
 Peer observations are keyed by peer URL, ledger sequence, and root hash. The
 same observation is handled once during `GOSSIP_MESSAGE_TTL_MS` (30 seconds by
 default), which prevents duplicate announcements from being counted or logged

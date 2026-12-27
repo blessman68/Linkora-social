@@ -3,7 +3,7 @@
 import { useState, useCallback } from "react";
 import { useWallet } from "./WalletProvider";
 import Link from "next/link";
-import { RichTextComposer } from "./RichTextComposer";
+import { RichTextComposer, type PollOption as DraftOption } from "./RichTextComposer";
 import { checkPostContent } from "../lib/contentFilter";
 
 const TRANSACTION_FEE_ESTIMATE = "~0.00001 XLM";
@@ -81,15 +81,15 @@ export function CreatePost({ onSuccess, compact = false, submitFn = submitPost }
   ];
 
   const handleSubmit = useCallback(
-    async (content: string, _attachments?: File[], pollOptions?: PollOption[]) => {
-      if (!publicKey) return;
+    async (content: string, _attachments?: File[], pollOptions?: DraftOption[]) => {
+      if (!publicKey) return false;
 
       // Pre-submission content validation (length, URLs, banned content)
       const validation = checkPostContent(content);
       if (!validation.valid) {
         setError(validation.error ?? "Content violates community guidelines");
         setStatus("error");
-        return;
+        return false;
       }
 
       setStatus("awaiting_signature");
@@ -100,7 +100,7 @@ export function CreatePost({ onSuccess, compact = false, submitFn = submitPost }
 
         const pollData: PollData | null = pollOptions && pollOptions.length > 0 ? {
           question: "Poll",
-          options: pollOptions,
+          options: pollOptions.map(({ id, text }) => ({ id, label: text, votes: 0 })),
         } : null;
 
         const result = await submitFn({
@@ -119,6 +119,7 @@ export function CreatePost({ onSuccess, compact = false, submitFn = submitPost }
         const message = err instanceof Error ? err.message : "Failed to create post";
         setError(message);
         setStatus("error");
+        return false;
       }
     },
     [publicKey, submitFn, onSuccess]
@@ -144,7 +145,7 @@ export function CreatePost({ onSuccess, compact = false, submitFn = submitPost }
   }
 
   // Success state
-  if (status === "success" && postId) {
+  if (status === "success" && postId !== null) {
     return (
       <div style={compact ? styles.compactContainer : styles.container}>
         <div style={styles.successState}>
@@ -179,7 +180,7 @@ export function CreatePost({ onSuccess, compact = false, submitFn = submitPost }
       <RichTextComposer
         onSubmit={handleSubmit}
         placeholder="What's happening?"
-        disabled={status !== "idle"}
+        disabled={status === "awaiting_signature" || status === "submitting"}
         users={mockUsers}
       />
 

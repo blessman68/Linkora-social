@@ -16,21 +16,16 @@ export function getMaxMessageBytes(env: NodeJS.ProcessEnv = process.env): number
 }
 
 export function createSendMessageSchema(maxBytes: number = getMaxMessageBytes()) {
-  const maxBase64Chars = Math.ceil(maxBytes / 3) * 4 + 4;
+  // POST /messages caps decoded ciphertext, excluding JSON and Base64 overhead.
+  // Adjacent byte lengths can occupy the same padded Base64 quartet.
+  const maxBase64Chars = Math.ceil(maxBytes / 3) * 4;
   return z.object({
     sender: stellarAddressSchema,
     recipient: stellarAddressSchema,
-    ciphertext_b64: base64Schema
-      .min(1)
-      .refine(
-        (val) => {
-          if (val.length > maxBase64Chars) return false;
-          return Buffer.from(val, "base64").length <= maxBytes;
-        },
-        {
-          message: `Ciphertext size exceeds maximum allowed size of ${maxBytes} bytes`,
-        }
-      ),
+    ciphertext_b64: base64Schema.min(1).refine(
+      (value) => value.length <= maxBase64Chars && Buffer.byteLength(value, "base64") <= maxBytes,
+      { message: `Ciphertext size exceeds maximum allowed size of ${maxBytes} bytes` }
+    ),
     message_index: z.number().int().min(0).max(2147483647),
     timestamp: z.number().int().positive(),
     signature: hex64BytesSchema,
