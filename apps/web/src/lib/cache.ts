@@ -7,7 +7,7 @@ export class MemoryCache<T> {
 
   constructor(
     private readonly maxEntries = 500,
-    private readonly defaultTtlMs = 60_000
+    private readonly defaultTtlMs = 30_000
   ) {
     if (!Number.isInteger(maxEntries) || maxEntries < 1) {
       throw new RangeError("maxEntries must be a positive integer");
@@ -70,5 +70,29 @@ export class MemoryCache<T> {
     for (const [key, entry] of this.entries) {
       if (entry.expiresAt <= now) this.entries.delete(key);
     }
+  }
+}
+
+export function readSessionCache<T>(key: string): T | undefined {
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (raw === null) return undefined;
+    const entry = JSON.parse(raw) as { value: T; expiresAt: number };
+    if (entry.expiresAt > Date.now()) return entry.value;
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // Browser storage can be unavailable or contain invalid data.
+  }
+  return undefined;
+}
+
+export function writeSessionCache<T>(key: string, value: T, ttlMs: number): void {
+  try {
+    window.sessionStorage.setItem(
+      key,
+      JSON.stringify({ value, expiresAt: Date.now() + ttlMs }),
+    );
+  } catch {
+    // A storage failure should never prevent returning fresh results.
   }
 }

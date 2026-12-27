@@ -1,0 +1,48 @@
+name: Prometheus — Validate rules
+
+on:
+  pull_request:
+    paths:
+      - "infra/prometheus/**"
+      - ".github/workflows/prometheus-validate.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "infra/prometheus/**"
+
+jobs:
+  validate:
+    name: Validate Prometheus config and rules
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install promtool
+        env:
+          PROM_VERSION: "2.51.2"
+        run: |
+          curl -fsSL \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/prometheus-${PROM_VERSION}.linux-amd64.tar.gz" \
+            | tar -xz --strip-components=1 -C /usr/local/bin \
+              "prometheus-${PROM_VERSION}.linux-amd64/promtool"
+          promtool --version
+
+      - name: Validate configuration and rule files
+        run: bash infra/prometheus/validate.sh
+
+      - name: Confirm promtool detects a wrong firing label
+        working-directory: infra/prometheus/tests
+        run: |
+          fixture=$(mktemp ./negative-XXXXXX.yml)
+          trap 'rm -f "$fixture"' EXIT
+          sed 's/severity: critical/severity: unexpected/' alert-rules.test.yml > "$fixture"
+          if output=$(promtool test rules "$fixture" 2>&1); then
+            echo "Expected a label mismatch" >&2
+            exit 1
+          fi
+          echo "$output"
+          grep -q 'unexpected' <<< "$output"
+          grep -q 'IndexerDown' <<< "$output"

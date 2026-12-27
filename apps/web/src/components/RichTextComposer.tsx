@@ -12,13 +12,21 @@ interface User {
   avatar?: string;
 }
 
-interface PollOption {
+export interface PollOption {
   id: string;
   text: string;
 }
 
+interface Attachment {
+  id: number;
+  file: File;
+  status: "uploading" | "done" | "error";
+  preview?: string;
+}
+
 interface RichTextComposerProps {
-  onSubmit: (content: string, attachments?: File[], poll?: PollOption[]) => void;
+  /** Return false to keep the draft available for retry. */
+  onSubmit: (content: string, attachments?: File[], poll?: PollOption[]) => void | Promise<void | boolean>;
   onCancel?: () => void;
   placeholder?: string;
   disabled?: boolean;
@@ -37,15 +45,18 @@ export function RichTextComposer({
   const [showMentionDropdown, setShowMentionDropdown] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [filteredUsers, setFilteredUsers] = useState<User[]>([]);
-  const [attachments, setAttachments] = useState<File[]>([]);
-  const [attachmentPreviews, setAttachmentPreviews] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const nextId = useRef(0);
+  const readers = useRef(new Map<number, FileReader>());
   const [showPoll, setShowPoll] = useState(false);
   const [pollOptions, setPollOptions] = useState<PollOption[]>([
     { id: "1", text: "" },
     { id: "2", text: "" },
   ]);
   const [showPreview, setShowPreview] = useState(false);
+  const submitting = useRef(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
   const editorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -55,7 +66,12 @@ export function RichTextComposer({
   const isNearLimit = charCount >= WARNING_THRESHOLD && charCount <= MAX_CONTENT_LENGTH;
   const isOverLimit = charCount > MAX_CONTENT_LENGTH;
   const isEmpty = content.trim().length === 0;
-  const isDisabled = isEmpty || isOverLimit || disabled || isSubmitting;
+  const isDisabled =
+    isEmpty ||
+    isOverLimit ||
+    disabled ||
+    isSubmitting ||
+    attachments.some((item) => item.status !== "done");
 
   // Filter users for mention autocomplete
   useEffect(() => {
@@ -170,32 +186,57 @@ export function RichTextComposer({
     [showMentionDropdown, filteredUsers, mentionIndex, insertMention]
   );
 
-  // Handle file selection
-  const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    const validFiles = files.filter(
-      (file) => file.type.startsWith("image/") || file.type.startsWith("video/")
-    );
+  useEffect(() => {
+    const active = readers.current;
+    return () => {
+      active.forEach((reader) => reader.abort());
+      active.clear();
+    };
+  }, []);
 
-    if (validFiles.length > 0) {
-      setAttachments((prev) => [...prev, ...validFiles]);
-
-      // Create previews
-      validFiles.forEach((file) => {
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          setAttachmentPreviews((prev) => [...prev, reader.result as string]);
-        };
-        reader.readAsDataURL(file);
-      });
+  const readAttachment = useCallback(({ id, file }: Attachment) => {
+    const reader = new FileReader();
+    readers.current.set(id, reader);
+    const finish = (preview?: string) => {
+      if (readers.current.get(id) !== reader) return;
+      readers.current.delete(id);
+      const status: Attachment["status"] = preview ? "done" : "error";
+      setAttachments((items) =>
+        items.map((item) => (item.id === id ? { ...item, status, preview } : item))
+      );
+      setLiveAnnouncement(file.name + (preview ? " uploaded successfully" : " upload failed"));
+    };
+    reader.onload = () => finish(typeof reader.result === "string" ? reader.result : undefined);
+    reader.onerror = () => finish();
+    try {
+      reader.readAsDataURL(file);
+    } catch {
+      finish();
     }
   }, []);
 
-  // Remove attachment
-  const removeAttachment = useCallback((index: number) => {
-    setAttachments((prev) => prev.filter((_, i) => i !== index));
-    setAttachmentPreviews((prev) => prev.filter((_, i) => i !== index));
-  }, []);
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const added = Array.from(e.target.files || [])
+      .filter((file) => file.type.startsWith("image/") || file.type.startsWith("video/"))
+      .map<Attachment>((file) => ({ id: nextId.current++, file, status: "uploading" }));
+    e.target.value = "";
+    setAttachments((items) => [...items, ...added]);
+    added.forEach(readAttachment);
+  };
+
+  const retryAttachment = (attachment: Attachment) => {
+    setAttachments((items) =>
+      items.map((item) => (item.id === attachment.id ? { ...item, status: "uploading" } : item))
+    );
+    readAttachment(attachment);
+  };
+
+  const removeAttachment = (id: number) => {
+    const reader = readers.current.get(id);
+    readers.current.delete(id);
+    reader?.abort();
+    setAttachments((items) => items.filter((item) => item.id !== id));
+  };
 
   // Handle poll option changes
   const handlePollOptionChange = useCallback((id: string, value: string) => {
@@ -232,19 +273,25 @@ export function RichTextComposer({
 
   // Handle submit
   const handleSubmit = useCallback(async () => {
-    if (isDisabled) return;
+    if (isDisabled || submitting.current) return;
+    submitting.current = true;
 
     setIsSubmitting(true);
     try {
       const pollData = showPoll
         ? pollOptions.filter((opt) => opt.text.trim().length > 0)
         : undefined;
-      await onSubmit(content, attachments.length > 0 ? attachments : undefined, pollData);
+      const accepted = await onSubmit(
+        content,
+        attachments.length > 0 ? attachments : undefined,
+        pollData
+      );
+      if (accepted === false) return;
 
       // Reset form
       setContent("");
       setAttachments([]);
-      setAttachmentPreviews([]);
+      setLiveAnnouncement("");
       setShowPoll(false);
       setPollOptions([
         { id: "1", text: "" },
@@ -252,6 +299,7 @@ export function RichTextComposer({
       ]);
       setShowPreview(false);
     } finally {
+      submitting.current = false;
       setIsSubmitting(false);
     }
   }, [isDisabled, content, attachments, showPoll, pollOptions, onSubmit]);
@@ -282,6 +330,23 @@ export function RichTextComposer({
 
   return (
     <div className="rich-text-composer">
+      {/* Visually-hidden live region for upload announcements */}
+      <div
+        role="status"
+        aria-live="assertive"
+        aria-atomic="true"
+        style={{
+          position: "absolute",
+          width: 1,
+          height: 1,
+          overflow: "hidden",
+          clip: "rect(0 0 0 0)",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {liveAnnouncement}
+      </div>
+
       {/* Toolbar */}
       <div className="composer-toolbar">
         <button
@@ -290,6 +355,7 @@ export function RichTextComposer({
           className="toolbar-btn"
           disabled={disabled}
           title="Add media"
+          aria-label="Add media"
         >
           📎
         </button>
@@ -300,6 +366,7 @@ export function RichTextComposer({
           multiple
           onChange={handleFileSelect}
           className="hidden"
+          aria-hidden="true"
         />
         <button
           type="button"
@@ -307,6 +374,7 @@ export function RichTextComposer({
           className="toolbar-btn"
           disabled={disabled}
           title="Add poll"
+          aria-label="Add poll"
         >
           📊
         </button>
@@ -316,6 +384,7 @@ export function RichTextComposer({
           className="toolbar-btn"
           disabled={disabled || !content}
           title="Preview"
+          aria-label="Preview post"
         >
           👁️
         </button>
@@ -368,20 +437,41 @@ export function RichTextComposer({
       )}
 
       {/* Attachments Preview */}
-      {attachmentPreviews.length > 0 && (
+      {attachments.length > 0 && (
         <div className="attachments-preview">
-          {attachmentPreviews.map((preview, index) => (
-            <div key={index} className="attachment-item">
-              <img src={preview} alt={`Attachment ${index + 1}`} />
-              <button
-                type="button"
-                onClick={() => removeAttachment(index)}
-                className="attachment-remove"
-              >
-                ✕
-              </button>
-            </div>
-          ))}
+          {attachments.map((attachment) => {
+            const {
+              id,
+              status,
+              file: { name: fileName },
+              preview,
+            } = attachment;
+            const statusLabel =
+              status === "done" ? "uploaded" : status === "error" ? "upload failed" : "uploading";
+            return (
+              <div key={id} className="attachment-item" aria-label={`${fileName}: ${statusLabel}`}>
+                {preview && <img src={preview} alt={fileName} />}
+                {status === "uploading" && <span>Uploading…</span>}
+                {status === "error" && (
+                  <button
+                    type="button"
+                    aria-label={`Retry ${fileName}`}
+                    onClick={() => retryAttachment(attachment)}
+                  >
+                    Upload failed. Retry
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => removeAttachment(id)}
+                  className="attachment-remove"
+                  aria-label={`Remove ${fileName}`}
+                >
+                  ✕
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
 

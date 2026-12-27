@@ -5,7 +5,10 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import * as Clipboard from "expo-clipboard";
 
 import { useDeletePost } from "../../hooks/useDeletePost";
-import { getFeedPost } from "../../hooks/useFeed";
+import { getCachedPostById, initDatabase } from "../../utils/db";
+import { useNetwork } from "../../hooks/useNetwork";
+import { LinkoraClient } from "linkora-sdk";
+import { Networks } from "@stellar/stellar-sdk";
 import { useWallet } from "../../hooks/useWallet";
 import { useTheme } from "../../theme/useTheme";
 import { useToast } from "../../context/ToastContext";
@@ -27,20 +30,48 @@ export default function PostDetailScreen() {
   const [post, setPost] = useState<Post | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const { ready, rpcUrl, contractId, isMainnet } = useNetwork();
+
   useEffect(() => {
-    if (!id) return;
-    setLoading(true);
-    getFeedPost(String(id))
-      .then((p) => {
-        setPost(p);
-      })
-      .catch((err) => {
-        console.error("Failed to load post details:", err);
-      })
-      .finally(() => {
-        setLoading(false);
+    if (!ready) return;
+    let active = true;
+    async function readPost(): Promise<Post | null> {
+      if (!id) return null;
+      await initDatabase();
+      const cached = await getCachedPostById(id);
+      if (cached || !/^\d{1,20}$/.test(id)) return cached;
+
+      const client = new LinkoraClient({
+        rpcUrl,
+        contractId,
+        networkPassphrase: isMainnet ? Networks.PUBLIC : Networks.TESTNET,
       });
-  }, [id]);
+      const remote = await client.getPost(BigInt(id));
+      if (!remote) return null;
+      return {
+        ...remote,
+        id,
+        username: remote.author,
+        like_count: Number(remote.like_count),
+        timestamp: Number(remote.timestamp),
+        tip_total: Number(remote.tip_total),
+      };
+    }
+
+    setLoading(true);
+    setPost(null);
+    readPost()
+      .then((result) => {
+        if (active) setPost(result);
+      })
+      .catch((err) => console.warn("Failed to load post details:", err))
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [id, ready, rpcUrl, contractId, isMainnet]);
 
   const isAuthor = Boolean(post && address === post.author);
 

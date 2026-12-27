@@ -7,13 +7,41 @@ on:
       - "packages/sdk/src/**"
       - "packages/sdk/package.json"
       - "packages/sdk/tsconfig.json"
+      - "docs/**"
       - ".github/workflows/sdk-docs.yml"
+      - "scripts/validate_docs_links.py"
+  pull_request:
+    paths:
+      - "packages/sdk/src/**"
+      - "packages/sdk/package.json"
+      - "packages/sdk/tsconfig.json"
+      - "docs/**"
+      - ".github/workflows/sdk-docs.yml"
+      - "scripts/validate_docs_links.py"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  validate-links:
+    name: Validate Documentation Links & Anchors
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Run link validator unit test suite
+        run: python scripts/validate_docs_links.py --test
+
+      - name: Validate documentation links and anchors
+        run: python scripts/validate_docs_links.py
+
   build-docs:
     name: Build TypeDoc
     runs-on: ubuntu-latest
@@ -34,6 +62,9 @@ jobs:
 
       - name: Generate SDK docs
         run: pnpm --filter linkora-sdk docs
+
+      - name: Validate generated SDK HTML links
+        run: python scripts/validate_generated_html_links.py packages/sdk/docs
 
 # deploy-docs job removed — GitHub Pages is not enabled on this repo.
 # Re-add when https://github.com/Epta-Node/Linkora-social/settings/pages is configured.

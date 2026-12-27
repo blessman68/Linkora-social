@@ -29,7 +29,7 @@ describe("NotificationsSection", () => {
   it("should toggle notification settings", () => {
     render(<NotificationsSection address="GPUBLICKEY" />);
 
-    const newFollowersToggle = screen.getByLabelText("Toggle New Followers");
+    const newFollowersToggle = screen.getByRole("switch", { name: "New Followers Browser push" });
 
     // Initially enabled
     expect(newFollowersToggle).toHaveAttribute("aria-checked", "true");
@@ -46,7 +46,7 @@ describe("NotificationsSection", () => {
   it("should persist settings to localStorage", () => {
     render(<NotificationsSection address="GPUBLICKEY" />);
 
-    const newLikesToggle = screen.getByLabelText("Toggle New Likes");
+    const newLikesToggle = screen.getByRole("switch", { name: "New Likes Browser push" });
     fireEvent.click(newLikesToggle);
 
     const savedSettings = localStorage.getItem("notification_settings");

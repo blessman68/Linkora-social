@@ -9,6 +9,10 @@ This document describes the major components of the Linkora platform and how the
 1. [High-level overview](#1-high-level-overview)
 2. [Component breakdown](#2-component-breakdown)
 3. [DM encryption architecture](#3-dm-encryption-architecture)
+4. [Transaction lifecycle troubleshooting](#4-transaction-lifecycle-troubleshooting)
+5. [Web and mobile deep links](#5-web-and-mobile-deep-links)
+6. [Database ownership](#6-database-ownership)
+7. [Persistent data inventory](PERSISTENT_DATA_INVENTORY.md)
 
 ---
 
@@ -37,6 +41,8 @@ This document describes the major components of the Linkora platform and how the
 ---
 
 ## 2. Component breakdown
+
+See the [creator analytics metric definitions](CREATOR_ANALYTICS.md) for data sources, window boundaries and aggregation rules.
 
 | Component        | Path                        | Role                                                                              |
 | ---------------- | --------------------------- | --------------------------------------------------------------------------------- |
@@ -181,3 +187,157 @@ Forward secrecy is planned for a future protocol version using a Double Ratchet 
 | High-level `DmService` (key publish, send, receive)  | [`packages/sdk/src/dm/index.ts`](../packages/sdk/src/dm/index.ts)       |
 | Relay server: Stellar signature verification         | [`services/dm-relay/src/auth.ts`](../services/dm-relay/src/auth.ts)     |
 | Relay server: message routes                         | [`services/dm-relay/src/routes.ts`](../services/dm-relay/src/routes.ts) |
+
+---
+
+## 4. Transaction lifecycle troubleshooting
+
+| Stage               | Implementation                                                                                                                   | Symptoms and what to inspect                                                                                                                                                                                                                                 |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Signing             | The wallet signs the prepared XDR. The SDK queue accepts a signer, and the web transaction helper requests the wallet signature. | A dismissed prompt or explicit wallet rejection stops the attempt before submission. Check the wallet error and whether the client called the submission RPC.                                                                                                |
+| Submission          | The client sends signed XDR with `sendTransaction` and records the returned hash.                                                | `PENDING` indicates acceptance for processing. `ERROR` indicates submission rejection. Inspect the submission response and its `errorResultXdr` when present. A transport timeout leaves the outcome uncertain, so look up the hash before submitting again. |
+| Ledger confirmation | The client polls `getTransaction` using the hash.                                                                                | `SUCCESS` confirms execution and identifies the ledger. `FAILED` means execution failed on-chain. Inspect `resultXdr` and available diagnostic events for the cause.                                                                                         |
+| Indexing            | The indexer ingests contract events and commits the domain rows and stream cursor to PostgreSQL.                                 | A successful transaction can precede visibility in the feed or other indexed reads. Compare the confirmation ledger with the indexer's committed cursor for the contract and query the affected read endpoint again.                                         |
+
+### Inspect a known transaction hash
+
+Use the same Stellar network as the wallet and application. Set `RPC_URL` to that network's RPC endpoint and `TX_HASH` to the 64-character hexadecimal hash from the wallet or submission response.
+
+```bash
+curl -sS "$RPC_URL" \
+  -H 'Content-Type: application/json' \
+  --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTransaction\",\"params\":{\"hash\":\"$TX_HASH\"}}" | jq
+```
+
+1. Read `result.status`. For `NOT_FOUND`, verify the network and hash, then poll again if submission was recent. For older transactions, check the RPC's retained ledger range or use an explorer on the same network.
+2. For `FAILED`, capture the hash, ledger and result or diagnostic details. Refreshing an indexed view cannot recover a failed operation.
+3. For `SUCCESS`, record `result.ledger` and identify the affected entity from the transaction result or events. For example, query `GET /api/posts/<postId>` on the app's indexer after a successful post creation.
+4. If the entity is missing and the indexer's `indexer_cursor.processed_cursor` for that contract is behind the confirmation ledger, allow ingestion to catch up and retry the read. If the cursor has reached or passed the ledger, check the contract ID, expected event, ingest logs and endpoint filters or caching. Preserve the original hash when investigating a confirmed write.
+
+### Code references
+
+| Concern                               | File                                                                                                                 |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Signing, submission and confirmation  | [SDK transaction queue](../packages/sdk/src/queue.ts), [web transaction helper](../apps/web/src/lib/tx.ts)           |
+| Event processing and committed cursor | [Indexer pipeline](../services/indexer/src/pipeline.ts)                                                              |
+| Post read endpoint                    | [Indexer post routes](../services/indexer/src/api/routes/posts.ts)                                                   |
+| RPC response fields                   | [Stellar RPC getTransaction](https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getTransaction) |
+
+---
+
+## 5. Web and mobile deep links
+
+The web app uses HTTPS routes on its deployed origin. The mobile app
+registers the `linkora` scheme and handles both initial launch URLs and URL
+events received while the app is already running.
+
+### Route reference
+
+In the examples, replace `{address}` with a Stellar account public key such
+as `GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF`. Replace
+`42` with an ID that exists on the target deployment.
+
+| Target | Browser path | Native URL example | Native screen |
+| --- | --- | --- | --- |
+| Post | [`/posts/{id}`](../apps/web/src/app/posts/%5Bid%5D/page.tsx) | `linkora://post/42` | [`/post/42`](../apps/mobile/app/post/%5Bid%5D.tsx) |
+| Profile | [`/profile/{address}`](../apps/web/src/app/profile/%5Baddress%5D/page.tsx) | `linkora://profile/{address}` | [`/profile/{address}`](../apps/mobile/app/profile/%5Baddress%5D.tsx) |
+| Pool | [`/pools/{id}`](../apps/web/src/app/pools/%5Bid%5D/page.tsx) | `linkora://pool/42` | [`/pools/42`](../apps/mobile/app/pools/%5Bid%5D.tsx) |
+| Direct message | [`/dm/{address}`](../apps/web/src/app/dm/%5Baddress%5D/page.tsx) | `linkora://dm/{address}` | [`/dm/{address}`](../apps/mobile/app/dm/%5Baddress%5D.tsx) |
+
+The [mobile parser](../apps/mobile/utils/deepLinks.ts) also accepts URLs of
+the form `https://linkora.social/{resource}/{value}` and
+`https://www.linkora.social/{resource}/{value}`, with the same resource
+names as the native URL column. It decodes the path segments and ignores
+query strings and fragments. For posts and pools it accepts 1–128 ASCII
+letters, digits, underscores or hyphens. Use positive decimal post IDs in
+shared links so the value also works with the web post lookup. Profile and DM
+links require a `G` followed by 55 uppercase Base32 characters. This shape
+check leaves checksum and account existence to the receiving application.
+
+### Fallback and signed-out behavior
+
+- The [Expo config](../apps/mobile/app.json) declares `linkora.social` as an
+  iOS associated domain. It has no `www` association or Android HTTPS intent
+  filter. An HTTPS link opens in the browser when the OS does not deliver it
+  to the app. Use the browser paths above for browser links. For example,
+  `/posts/42` is a browser detail path and `/post/42` is the mobile
+  parser's HTTPS path. The browser has no matching detail page at `/post/42`
+  or `/pool/42`.
+- A device needs an installed handler to open `linkora://` links. For a web
+  fallback, provide the corresponding HTTPS browser link alongside it.
+- The [mobile root handler](../apps/mobile/app/_layout.tsx) ignores rejected
+  URLs. For example, `linkora://profile/alice` fails the key shape check and
+  `linkora://post/%2F` fails the ID check after decoding. The handler leaves
+  navigation to Expo Router when it rejects a URL. A regular launch at
+  [the app root](../apps/mobile/app/index.tsx) redirects to the feed.
+- An accepted ID can still reference a missing record. A missing post
+  shows **Post not found** in mobile or **Post Not Found** with an Explore
+  link on web. A browser post path like `/posts/abc` fails bigint conversion
+  and uses the [web error fallback](../apps/web/src/app/error.tsx).
+- A signed-out launch into a valid post or profile can load the detail
+  without a connected wallet. Wallet actions still require a connection.
+  A signed-out browser DM shows a Freighter connection prompt. The native
+  DM opens its screen, with relay setup and sending gated on the wallet.
+
+### Verification
+
+1. With a known post ID or profile key, open the browser path and the native
+   URL on their respective platforms with the wallet disconnected. For
+   mobile, try both a cold start and an already running app.
+2. Open the invalid identifier examples above and compare the parser and
+   browser fallback behavior. Try a valid numeric post ID that does not
+   exist to check the missing-post state separately.
+3. Open a profile HTTPS link with app association enabled and with the
+   association unavailable to check native delivery and browser fallback.
+
+---
+
+## 6. Database ownership
+
+A service's `DATABASE_URL` selects its database. Use the deployment's actual
+database and schema when tracing a row. The [base Compose file](../docker-compose.yml)
+points the indexer, oracle, search and notification at the same PostgreSQL
+database, while the [staging overlay](../docker-compose.staging.yml) gives
+notification a separate database.
+
+| Service | Schema owner and write path | Read consumers | Migration location |
+| --- | --- | --- | --- |
+| Indexer | Owns indexed contract data, including `raw_events`, profiles, posts, follows, tips and pools. The [ingestion pipeline](../services/indexer/src/pipeline.ts) commits raw events, [domain writes](../services/indexer/src/handlers) and the processed cursor in one transaction. The [notification service module](../services/indexer/src/notifications/service.ts) writes preferences and device tokens. The [event dispatcher](../services/indexer/src/notifications/events.ts) records push deduplication in `sent_notifications`. | [Indexer REST API](../services/indexer/src/api/index.ts) serves web and mobile clients. Search and the analytics oracle read the shared indexed data. | [Indexer SQL migrations](../services/indexer/migrations/README.md) and startup initialization in [`index.ts`](../services/indexer/src/index.ts). |
+| DM relay | Owns `dm_messages` and `message_idempotency` in its relay database. [Relay database code](../services/dm-relay/src/database.ts) stores ciphertext and idempotency records, tracks delivery and removes expired records. | [Relay routes](../services/dm-relay/src/routes.ts) provide message retrieval to authenticated clients through the relay. | [Relay SQL migrations](../services/dm-relay/migrations) and [migration runner](../services/dm-relay/src/migrate.ts). |
+| Notification | The [preferences module](../services/notification/src/preferences.ts) reads and upserts `notification_preferences` via the configured pool, with a process-local store when no pool is configured. The optional [in-app adapter](../services/notification/src/channels/inapp.ts) writes inbox rows and read flags when a caller wires it with a compatible schema. | The [preferences routes](../services/notification/src/index.ts) and [dispatcher](../services/notification/src/dispatcher.ts) read preferences. The in-app adapter broadcasts its inserted row to the caller's subscribers. | Standalone preference columns are created or extended in [`ensureTableColumns`](../services/notification/src/preferences.ts). On a shared database, [indexer migration 011](../services/indexer/migrations/011_notification_preferences.sql) defines the base preference table. |
+| Search | Reads indexer-owned posts and profiles in the [search entry point](../services/search/src/index.ts). The separate [search indexing helper](../services/search/src/indexer.ts) contains writes to derived `search_vector` columns when wired. | Search API clients consume ranked results. | Search schema for the shared dataset lives in [indexer migrations](../services/indexer/migrations), including the [post FTS column](../services/indexer/migrations/009_posts_fts.sql) and [unified search view](../services/indexer/migrations/018_search_index.sql). |
+| Analytics oracle | The [oracle query layer](../services/analytics-oracle/src/db.ts) reads the indexer's SQL data. The [oracle entry point](../services/analytics-oracle/src/index.ts) produces attestations for on-chain submission. | Oracle aggregation reads indexed activity such as posts, follows and tips. Consumers of signed attestations use the oracle API or chain. | Uses the [indexer migrations](../services/indexer/migrations) for shared tables. |
+
+The [media service](../services/media/src/index.ts) processes uploaded image
+bytes in its current entry point without a database connection. Redis caches
+and rate-limit counters are operational state.
+
+### Shared datasets and derived projections
+
+- **Contract data.** The contract owns on-chain state. Indexer tables are
+  off-chain projections of its events. The [cursor](../services/indexer/migrations/006_indexer_cursor.sql)
+  tracks ingestion progress and the [state root](../services/indexer/src/stateRoot.ts)
+  records a digest of processed state. Search and oracle consumers use the
+  indexed copy, so their results depend on indexer freshness.
+- **Search and ranking.** The [`search_index` view](../services/indexer/migrations/018_search_index.sql)
+  derives from profiles and posts. The [score refresh job](../services/indexer/src/score-refresh.ts)
+  refreshes `post_scores`, and the [reputation writer](../services/indexer/src/reputation.ts)
+  maintains `reputation_scores`. Source record changes belong to the indexer
+  ingestion path.
+- **Notification data.** Both notification entry points can touch
+  `notification_preferences` when pointed at the same schema. The indexer
+  [sent-notification ledger](../services/indexer/migrations/008_sent_notifications.sql)
+  tracks dispatch deduplication. The indexer
+  [inbox definitions](../services/indexer/migrations/016_notifications.sql)
+  [use different columns](../services/indexer/migrations/020_notifications.sql)
+  from the standalone in-app adapter. Check the deployed table shape and the
+  caller's SQL before assuming either inbox definition supports that adapter.
+
+### Verification
+
+Check `current_database()`, `current_schema()` and the deployed migration
+history or schema against the write path above. Confirm the oracle role has
+read access to shared tables, relay writes use the relay database, and
+notification preference routes use the intended shared or separate schema.
+See the [deployment migration steps](deployment.md#3-database-migration-steps)
+and [migration CI workflow](../.github/workflows/migrations.yml).

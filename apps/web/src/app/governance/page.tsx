@@ -1,10 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Participation } from "@/components/governance/Participation";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useWalletContext } from "@/components/WalletProvider";
 import { LinkoraClient, GovParameter, GovProposal, GovStatus } from "linkora-sdk";
 import { Address, nativeToScVal } from "@stellar/stellar-sdk";
 import { EmptyStateIllustration } from "@/components/ui/EmptyStateIllustration";
+import { VoteChoice } from "@/components/governance/VoteChoice";
 import { buildSignAndSubmit } from "@/lib/tx";
 
 const RPC_URL = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
@@ -15,6 +19,7 @@ const NETWORK_PASSPHRASE =
 type ProposalWithQuorum = GovProposal & { effectiveQuorum: number };
 const GOVERNANCE_PARAMETERS = Object.values(GovParameter) as GovParameter[];
 const PAGE_SIZE = 10;
+const POLL_INTERVAL_MS = 30_000;
 
 const ALLOW_LOCAL_HTTP =
   RPC_URL.startsWith("http://localhost:") || RPC_URL.startsWith("http://127.0.0.1:");
@@ -42,17 +47,19 @@ export default function GovernancePage() {
   const [isVoting, setIsVoting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const fetchProposals = async (targetPage: number = 1) => {
-    if (!CONTRACT_ID) return;
-    setLoading(true);
+  const loadedPage = useRef(1);
+  const requestInProgress = useRef(false);
+
+  const fetchProposals = useCallback(async (targetPage = 1, refresh = false) => {
+    if (!CONTRACT_ID || requestInProgress.current) return;
+    requestInProgress.current = true;
+    if (!refresh) setLoading(true);
     setFetchError(null);
     try {
       const fetched: ProposalWithQuorum[] = [];
-      // Bounded page scan: fetch at most PAGE_SIZE proposals per request instead
-      // of scanning forever with while(true). "End of list" is detected by an id
-      // lookup failure, but only ever advances one page at a time.
-      const startId = (targetPage - 1) * PAGE_SIZE + 1;
-      const endId = startId + PAGE_SIZE - 1;
+      // Refresh the loaded pages so status changes also reach the history tab.
+      const startId = refresh ? 1 : (targetPage - 1) * PAGE_SIZE + 1;
+      const endId = targetPage * PAGE_SIZE;
       let foundAny = false;
       for (let n = startId; n <= endId; n++) {
         const id = BigInt(n);
@@ -67,7 +74,7 @@ export default function GovernancePage() {
         }
       }
       setProposals((prev) => {
-        const combined = targetPage === 1 ? fetched : [...prev, ...fetched];
+        const combined = refresh || targetPage === 1 ? fetched : [...prev, ...fetched];
         const seen = new Set<string>();
         return combined.filter((p) => {
           const key = (p as { id?: { toString?: () => string } }).id?.toString?.() ?? "";
@@ -76,21 +83,64 @@ export default function GovernancePage() {
           return true;
         });
       });
-      const reachedEnd = fetched.length < PAGE_SIZE;
+      const reachedEnd = fetched.length < endId - startId + 1;
       setHasMore(foundAny && !reachedEnd);
-      setPage(targetPage);
+      loadedPage.current = refresh
+        ? Math.max(1, Math.ceil(fetched.length / PAGE_SIZE))
+        : targetPage;
+      setPage(loadedPage.current);
     } catch (e) {
       // A transient RPC failure should not wipe the already-loaded list. Surface
       // it so the boundary can render feedback while keeping existing proposals.
       setFetchError(e instanceof Error ? e.message : "Failed to fetch proposals");
     } finally {
+      requestInProgress.current = false;
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchProposals(1);
-  }, []);
+    if (!CONTRACT_ID) return;
+    let interval: number | undefined;
+
+    function stopPolling() {
+      window.clearInterval(interval);
+      interval = undefined;
+    }
+
+    function refresh() {
+      if (!document.hidden) void fetchProposals(loadedPage.current, true);
+    }
+
+    function syncPolling() {
+      if (document.hidden) {
+        stopPolling();
+      } else if (interval === undefined) {
+        refresh();
+        interval = window.setInterval(refresh, POLL_INTERVAL_MS);
+      }
+    }
+
+    // Visibility handles tab switches. Focus can also return to a visible window.
+    function handleFocus() {
+      if (!document.hidden && interval === undefined) syncPolling();
+    }
+
+    function handleBlur() {
+      stopPolling();
+    }
+
+    syncPolling();
+    document.addEventListener("visibilitychange", syncPolling);
+    window.addEventListener("focus", handleFocus);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      stopPolling();
+      document.removeEventListener("visibilitychange", syncPolling);
+      window.removeEventListener("focus", handleFocus);
+      window.removeEventListener("blur", handleBlur);
+    };
+  }, [fetchProposals]);
 
   const handlePropose = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -251,7 +301,12 @@ export default function GovernancePage() {
                     <div className="flex justify-between items-start mb-4">
                       <div>
                         <h3 className="text-lg font-bold text-[var(--foreground)]">
-                          Proposal #{p.id.toString()}: Update {p.parameter}
+                          <Link
+                            href={`/governance/${p.id.toString()}`}
+                            className="hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+                          >
+                            Proposal #{p.id.toString()}: Update {p.parameter}
+                          </Link>
                         </h3>
                         <p className="text-sm text-[var(--text-muted)] font-mono mt-1">
                           Proposer: {p.proposer.slice(0, 6)}…{p.proposer.slice(-4)}
@@ -272,12 +327,10 @@ export default function GovernancePage() {
                         </p>
                       </div>
                       <div className="p-3 rounded-lg bg-[var(--muted)]/40 border border-[var(--border)]">
-                        <p className="text-xs text-[var(--text-muted)] uppercase tracking-wider mb-1">
-                          Effective Quorum
-                        </p>
-                        <p className="text-lg font-semibold text-[var(--foreground)]">
-                          {p.effectiveQuorum}
-                        </p>
+                        <Participation
+                          total={p.votes_for + p.votes_against}
+                          quorum={p.effectiveQuorum}
+                        />
                       </div>
                     </div>
 
@@ -288,22 +341,12 @@ export default function GovernancePage() {
                       </div>
 
                       {connected && p.status === GovStatus.Active && (
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            onClick={() => handleVote(p.id, true)}
-                            disabled={isVoting}
-                            className="flex-1 sm:flex-none px-4 py-2 bg-green-600/20 text-green-500 hover:bg-green-600/30 border border-green-600/50 rounded-lg transition-colors text-sm font-medium"
-                          >
-                            Vote For
-                          </button>
-                          <button
-                            onClick={() => handleVote(p.id, false)}
-                            disabled={isVoting}
-                            className="flex-1 sm:flex-none px-4 py-2 bg-red-600/20 text-red-500 hover:bg-red-600/30 border border-red-600/50 rounded-lg transition-colors text-sm font-medium"
-                          >
-                            Vote Against
-                          </button>
-                        </div>
+                        <VoteChoice
+                          key={String(p.id)}
+                          proposalId={p.id}
+                          disabled={isVoting}
+                          onConfirm={(choice) => handleVote(p.id, choice === "for")}
+                        />
                       )}
 
                       {connected && p.status === GovStatus.Passed && (

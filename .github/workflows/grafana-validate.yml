@@ -1,0 +1,33 @@
+name: Grafana — Validate dashboard identifiers and datasources
+
+on:
+  pull_request:
+    paths:
+      - "infra/grafana/**"
+      - ".github/workflows/grafana-validate.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "infra/grafana/**"
+
+jobs:
+  check-datasources:
+    name: Verify dashboard identifiers and datasource references
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check identifier validation fixtures
+        run: bash infra/grafana/test-identifiers.sh
+
+      - name: Check provisioned dashboard and panel identifiers
+        run: python3 infra/grafana/check-identifiers.py
+
+      - name: Install yq
+        uses: mikefarah/yq@v4.55.1
+
+      - name: Check dashboard datasource references
+        run: bash infra/grafana/check-datasources.sh

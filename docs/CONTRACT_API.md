@@ -76,9 +76,11 @@ The tables below list every public function on `LinkoraContract` grouped by modu
 
 ### Pools
 
+See [Managing pool approvals](POOL_ADMINISTRATION.md) for signer requirements and a three-admin example.
+
 | Function                | Auth                  | Inputs                                                                           | Returns                |
 | ----------------------- | --------------------- | -------------------------------------------------------------------------------- | ---------------------- |
-| `create_pool`           | caller (first signer) | `signers: Vec<Address>`, `pool_id: Symbol`, `token: Address`, `threshold: u32`   | `()`                   |
+| `create_pool` | Admin | `admin: Address`, `pool_id: Symbol`, `token: Address`, `initial_admins: Vec<Address>`, `threshold: u32` | `()` |
 | `pool_deposit`          | caller (`depositor`)  | `depositor: Address`, `pool_id: Symbol`, `token: Address`, `amount: i128`        | `()`                   |
 | `pool_withdraw`         | Multi-sig             | `signers: Vec<Address>`, `pool_id: Symbol`, `recipient: Address`, `amount: i128` | `()`                   |
 | `get_pool`              | none                  | `pool_id: Symbol`                                                                | `Option<Pool>`         |
@@ -185,6 +187,33 @@ The tables below list every public function on `LinkoraContract` grouped by modu
 
 ---
 
+## Soroban storage lifecycle
+
+The [Stellar state archival reference](https://developers.stellar.org/docs/learn/fundamentals/contract-development/storage/state-archival) describes what happens when a storage entry runs out of ledgers to live (TTL).
+
+| Storage category | Example key and writer                                                                                                                                                                                                                                                              | Lifecycle and maintenance                                                                                                                                                                                                                                                                                                                                                                              |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Instance         | [`TREASURY`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L91) is written by [`initialize`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L713) and updated by [`set_treasury`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L3042). | Instance values share the contract instance's TTL. Mutating entry points such as `initialize` and `set_treasury` call [`bump_instance`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L4632). As ledgers advance, the shared TTL shrinks. If it expires, restore the archived instance to access the treasury again.                                                                    |
+| Temporary        | [`StorageKey::TipCooldown(post_id, tipper)`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L38) is written by [`tip`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L2518).                                                                           | Each successful tip stores its ledger and calls [`bump_temp`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L4625). For a tip at ledger 1,000 with a window of 10, ledger 1,009 is still blocked and ledger 1,010 satisfies the cooldown check. The entry can remain live after the cooldown ends. Storage expiry permanently removes it, and subsequent tips can create a fresh entry. |
+| Persistent       | [`StorageKey::Post(id)`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L27) is written by [`create_post`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L2107).                                                                                       | Creation and a successful [`get_post`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L2171) call [`bump`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L4617) for that post. Each post has its own TTL. If it expires, the post can be restored from the archive. An explicit `delete_post` removes the record as an application action.                                |
+
+These helpers use a threshold of 534,900 ledgers and a target of 535,000
+ledgers, subject to network TTL limits. A helper extends an entry when
+its remaining TTL is below the threshold. A simulated read can inspect
+the result, while a successful submitted transaction is needed to
+persist a TTL extension.
+
+### Verification
+
+The [contract suite](../packages/contracts/contracts/linkora-contracts/src/test.rs)
+includes `test_instance_storage_ttl_extended_after_mutation`,
+`test_tip_cooldown_100_ledgers_allows_after_advance`, and
+`test_profile_write_extends_ttl` for a persistent record that uses the same
+`bump` helper. When checking a new storage key, advance the test ledger
+and verify its remaining TTL separately from the application's behavior.
+
+---
+
 ## Table of Contents
 
 1. [Stellar HTTP Authentication (v1)](#1-stellar-http-authentication-v1)
@@ -196,15 +225,13 @@ The tables below list every public function on `LinkoraContract` grouped by modu
 7. [Worked Example](#7-worked-example)
 8. [Protected Endpoints](#8-protected-endpoints)
 9. [Known Limitations of v1](#9-known-limitations-of-v1)
-10. [Reputation Module (Post Scoring)](#10-reputation-module-post-scoring)
-    - [10.1 Overview and Implementation Status](#101-overview-and-implementation-status)
-    - [10.2 Storage](#102-storage)
-    - [10.3 Scoring Signals and Formula](#103-scoring-signals-and-formula)
-    - [10.4 Recency Decay](#104-recency-decay)
-    - [10.5 Tier Thresholds](#105-tier-thresholds)
-    - [10.6 Reading Scores via the Indexer API](#106-reading-scores-via-the-indexer-api)
-    - [10.7 Score Refresh Lifecycle](#107-score-refresh-lifecycle)
-    - [10.8 Planned: on-chain Reputation and SDK Integration](#108-planned-on-chain-reputation-and-sdk-integration)
+10. [Reputation Module (Post Scoring)](../packages/reputation/README.md)
+    - [Scoring Signals and Weights](../packages/reputation/README.md#scoring-signals-and-weights)
+    - [Scoring Formula](../packages/reputation/README.md#scoring-formula)
+    - [Tier Thresholds](../packages/reputation/README.md#tier-thresholds)
+    - [Code Example](../packages/reputation/README.md#code-example)
+    - [On-Chain Reputation Module](../packages/reputation/README.md#on-chain-reputation-module)
+    - [Data Sources](../packages/reputation/README.md#data-sources)
 
 ---
 
@@ -218,7 +245,8 @@ against another.
 The canonical implementation lives in `packages/types/src/auth.ts` (`buildAuthMessage`,
 `canonicalizeAuthPath`) and is shared by the verifier and the first-party clients. External
 integrators should implement the format below directly — see the
-[migration guide](./MIGRATION_AUTH_V1.md) for a self-contained reference implementation.
+[migration guide](./MIGRATION_AUTH_V1.md) for a self-contained reference implementation
+and the [caller, signer and affected profile glossary](./MIGRATION_AUTH_V1.md#who-authorizes-the-request).
 
 ### Why the `v1:` prefix
 
@@ -718,6 +746,8 @@ await sub.start();
 ---
 
 ### Error Reference
+
+See [Contract error recovery](contract-recovery.md) for client actions across all operations.
 
 | Code | Name                  | Cause                                                        |
 | ---- | --------------------- | ------------------------------------------------------------ |
@@ -1465,3 +1495,113 @@ The reverse index `BlockedBy` is used by the indexer and UI to efficiently enume
 | -------------- | -------------------- | ------ | ------------------------ |
 | `BlockEvent`   | `blocker`, `blocked` | —      | `block_user` succeeds.   |
 | `UnblockEvent` | `blocker`, `blocked` | —      | `unblock_user` succeeds. |
+
+---
+
+## Contract event compatibility checklist
+
+Review the contract definition, the indexer's raw event and projection
+paths, and the SDK decoder together before releasing an event change.
+
+- [ ] **Event names.** Record the Rust event type, the exact fixed topic
+      symbols on the wire, and the event names exposed by the indexer and SDK.
+      Check RPC filters, dispatch tables, and subscriber aliases before renaming.
+- [ ] **Topics.** Record every fixed and dynamic topic in order, including
+      its Soroban type. Verify positional decoding and filter behavior. Moving
+      a field between topics and data changes the wire contract.
+- [ ] **Data fields.** Record the encoding (map, vector, or single value),
+      keys or positions, types, units, and missing-value behavior. Preserve
+      exact integers for `u64` IDs and `i128` amounts. Treat an added field as
+      compatible only after verifying how older readers handle it.
+- [ ] **Versioning and rollout.** For an incompatible change, use a
+      distinct event name or an explicit version discriminator and keep the old
+      decoder available for historical replay. Deploy readers that understand both
+      shapes before emitting the new one. If both forms are emitted during rollout,
+      confirm projections apply the logical change once.
+- [ ] **Bindings and fixtures.** Regenerate SDK bindings with `pnpm codegen`
+      after a spec change. Review the generated event definitions and schema hash
+      as described in the [SDK README](../packages/sdk/README.md#contract-schema-changes).
+      The schema hash signals a spec change. Dispatch still needs enough information
+      to decode each event version. Keep historical fixtures and add raw RPC XDR
+      fixtures produced by the updated contract.
+
+### Worked example
+
+1. [`create_post`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L2107)
+   saves the post and publishes [`PostCreatedEvent`](../packages/contracts/contracts/linkora-contracts/src/lib.rs#L350).
+   The decoded wire topics are the symbol `post_created_event`, the
+   `u64` post ID, and the author's `Address`, in that order. Both fields are
+   marked `#[topic]`, so the event carries no named data fields.
+2. The [indexer adapter](../services/indexer/src/index.ts#L301) passes the RPC
+   topics and value to ingestion. The [domain processor](../services/indexer/src/domain-processor.ts#L487)
+   dispatches on `post_created`, reads the named ID and author, and inserts a
+   post projection with the event's ledger as `created_ledger`.
+3. The [SDK parser](../packages/sdk/src/events/types.ts) likewise recognizes
+   `post_created` and reads named fields. Its [existing fixture](../packages/sdk/src/__tests__/events.test.ts#L100)
+   decodes a map with `id: 42` and `author` into a typed event with `id: 42n`.
+
+The existing indexer and SDK fixture paths use a different name and field
+layout from the Soroban emission. The fixture proves the legacy shape is
+consumed. To verify the Soroban shape, capture a real RPC event and check
+that both readers recognize `post_created_event` and extract the positional
+ID and author. That raw shape requires reader changes in the current code.
+
+### Verification
+
+Use the existing [contract suite](../packages/contracts/contracts/linkora-contracts/src/test.rs),
+[indexer domain fixtures](../services/indexer/src/__tests__/domain-processor.test.ts#L131),
+and [SDK decoder fixtures](../packages/sdk/src/__tests__/events.test.ts) when
+reviewing an event change. Assert the emitted topics and data first, then
+feed the same captured event to both readers. For a post creation, verify
+the stored ID, author, and ledger in the projection and the exact `bigint`
+ID in the typed SDK event. Include a historical event to verify replay after
+the change.
+
+---
+
+## Cross-Language Event Fixtures & Decoding
+
+To ensure that Rust contract tests and TypeScript/JavaScript SDK consumers agree on event topic and data serialization, cross-language fixtures capture representative contract event encodings.
+
+### Event Serialization Format
+
+Soroban contract events consist of:
+1. **Topics**: An array of `ScVal` topics. The first topic is always the event name symbol (e.g. `ProfileSetEvent`, `PoolCreatedEvent`, or `PoolDepositEvent`). Subsequent topics represent indexed fields (e.g. address or ID).
+2. **Data**: An `ScVal` representing the payload fields (or a map/tuple of payload values).
+
+When events are ingested by the Linkora SDK, `parseContractEvent` decodes the raw event and normalizes it into typed domain events (`ProfileSetEvent`, `PoolCreatedEvent`, `PoolDepositEvent`, etc.).
+
+### Representative Event Fixture Schema
+
+Cross-language test fixtures are maintained in `packages/sdk/src/__tests__/fixtures/events.fixture.json`. The fixture contains representative topic and value encodings matching the Rust contract test emissions:
+
+- **`profile_event`** (`ProfileSetEvent`):
+  - Topics: `["ProfileSetEvent"]`
+  - Data: `{ "user": "GBZXN7PIRZGNMHGA728YVUKDXSDJ6GHWULQKDT6XY2DDW2DY7AWWUTBS", "username": "alice_test" }`
+  - Normalized type: `profile_set`
+  - Fields: `user`, `username`
+
+- **`pool_created_event`** (`PoolCreatedEvent`):
+  - Topics: `["PoolCreatedEvent"]`
+  - Data: `{ "pool_id": "community_pool", "token": "CBIELTK6YBZJU5UP2WWQEUCYJLPU6QXNGBMXPO5YB7UHQZ2OU7O5EBEO", "admins": ["GBZXN7PIRZGNMHGA728YVUKDXSDJ6GHWULQKDT6XY2DDW2DY7AWWUTBS"], "threshold": 1 }`
+  - Normalized type: `pool_created`
+  - Fields: `pool_id`, `token`, `admins`, `threshold`
+
+- **`pool_deposit_event`** (`PoolDepositEvent`):
+  - Topics: `["PoolDepositEvent"]`
+  - Data: `{ "depositor": "GBZXN7PIRZGNMHGA728YVUKDXSDJ6GHWULQKDT6XY2DDW2DY7AWWUTBS", "pool_id": "community_pool", "amount": "10000" }`
+  - Normalized type: `pool_deposit`
+  - Fields: `depositor`, `pool_id`, `amount`
+
+### Reproducible Fixture Regeneration
+
+To regenerate or verify the cross-language fixtures from contract tests:
+
+1. **Emit Contract Event in Rust Test**:
+   Execute a contract action (e.g. `client.set_profile` or `client.create_pool`) in `packages/contracts/contracts/linkora-contracts/src/test.rs`.
+2. **Inspect Emitted Event**:
+   Extract the event topics and data from `env.events().all()`.
+3. **Export to Fixture**:
+   Update `packages/sdk/src/__tests__/fixtures/events.fixture.json` with the representative payload structure.
+4. **Run SDK Decoder Test**:
+   The decoder test in `packages/sdk/src/__tests__/events.test.ts` imports the fixture, runs `parseContractEvent`, and validates that all fields round-trip with matching values.

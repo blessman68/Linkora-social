@@ -7,6 +7,53 @@ on:
   pull_request:
 
 jobs:
+  workflow-lint:
+    name: Check workflow expressions and job dependencies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install actionlint 1.7.12
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Check dependency diagnostics against disposable workflows
+        run: |
+          fixture="$RUNNER_TEMP/dependency.yml"
+          cat > "$fixture" <<'YAML'
+          on: push
+          jobs:
+            build:
+              runs-on: ubuntu-latest
+              steps:
+                - run: echo build
+            deploy:
+              needs: missing_build
+              runs-on: ubuntu-latest
+              steps:
+                - run: echo deploy
+          YAML
+          if output=$(actionlint -no-color "$fixture" 2>&1); then
+            echo "Expected an unknown job diagnostic" >&2
+            exit 1
+          fi
+          echo "$output"
+          grep -q 'missing_build.*\[job-needs\]' <<< "$output"
+          sed -i 's/needs: missing_build/needs: build/' "$fixture"
+          actionlint "$fixture"
+          echo "Corrected dependency passed"
+
+      - name: Annotate workflow errors
+        run: |
+          echo "::add-matcher::.github/actionlint-matcher.json"
+          actionlint -no-color -shellcheck="" -pyflakes=""
+
   lockfile-check:
     name: Verify pnpm lockfile
     runs-on: ubuntu-latest
@@ -70,6 +117,9 @@ jobs:
         run: |
           pnpm --filter @linkora/reputation typecheck
           pnpm --filter @linkora/analytics typecheck
+
+      - name: Validate generated SDK bindings in pull requests
+        run: pnpm --filter @linkora/codegen validate
 
       - name: Run JS/TS tests
         run: pnpm test
@@ -171,10 +221,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.84.0
           targets: wasm32v1-none
+          components: rustfmt, clippy
+
+      - name: Report Rust compiler and target versions
+        run: |
+          echo "=== Rust Toolchain Environment ==="
+          rustc --version
+          cargo --version
+          rustup show
+          echo "Target wasm32v1-none available:"
+          rustc --print target-list | grep wasm32v1-none || true
 
       - name: Cache Cargo registry
         uses: actions/cache@v6
@@ -201,6 +262,52 @@ jobs:
         run: |
           cargo build --target wasm32v1-none --release -p linkora-contracts
           cp target/wasm32v1-none/release/linkora_contracts.wasm contracts/linkora-contracts/linkora_contracts.wasm
+
+      - name: Record build metadata
+        run: |
+          mkdir -p dist
+          cat <<EOF > dist/build-metadata.json
+          {
+            "compiler": "$(rustc --version)",
+            "cargo": "$(cargo --version)",
+            "target": "wasm32v1-none",
+            "commit": "${{ github.sha }}",
+            "ref": "${{ github.ref }}",
+            "built_at": "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          }
+          EOF
+          cat dist/build-metadata.json
+
+      - name: Upload contract build artifact with compiler version and source commit
+        uses: actions/upload-artifact@v7
+        with:
+          name: contract-build-artifact
+          path: |
+            packages/contracts/contracts/linkora-contracts/linkora_contracts.wasm
+            packages/contracts/dist/build-metadata.json
+
+      - name: Download WASM size baseline artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: contract-wasm-sizes
+          path: packages/contracts/wasm-size-baseline
+
+      - name: Publish WASM size summary
+        run: |
+          if [ -f wasm-size-baseline/wasm-sizes.json ]; then
+            BASELINE_PATH=wasm-size-baseline/wasm-sizes.json node scripts/wasm-size-summary.js
+          else
+            node scripts/wasm-size-summary.js
+          fi
+
+      - name: Upload contract WASM sizes artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: contract-wasm-sizes
+          path: packages/contracts/wasm-sizes.json
+          retention-days: 30
 
       - name: Run unit tests
         run: cargo test

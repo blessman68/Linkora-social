@@ -18,14 +18,17 @@ This guide covers production deployment of the three Linkora backend services:
 2. [Environment Variable Reference](#2-environment-variable-reference)
    - [Shared rate limiting (`REDIS_URL`)](#24-shared-rate-limiting-redis_url)
 3. [Database Migration Steps](#3-database-migration-steps)
+   - [3a. Migration Rollback Decision Matrix](#3a-migration-rollback-decision-matrix)
+   - [3b. Test Network Reset Recovery](#3b-test-network-reset-recovery)
 4. [Docker Compose Deployment](#4-docker-compose-deployment)
 5. [Kubernetes Deployment](#5-kubernetes-deployment)
 6. [Health Check Endpoints](#6-health-check-endpoints)
 7. [Scaling Guidelines](#7-scaling-guidelines)
 8. [Monitoring and Alerting](#8-monitoring-and-alerting)
 9. [Backup and Recovery](#9-backup-and-recovery)
-10. [Notification Service](#10-notification-service-servicessnotification)
+10. [Notification Service](#10-notification-service-servicesnotification)
 11. [Search Service](#11-search-service-servicessearch)
+13. [Preview Environment Smoke Test](#13-preview-environment-smoke-test)
 
 ---
 
@@ -145,6 +148,8 @@ deployment then reports `rateLimiter: { store: "memory", shared: false }` on
 
 ## 3. Database Migration Steps
 
+See [Reading migration summaries](migration-summary.md) for annotated CI output.
+
 ### Indexer
 
 The indexer uses plain SQL migrations in `services/indexer/migrations/`, numbered `001_` through `011_`. Apply them in order:
@@ -191,6 +196,255 @@ cd services/dm-relay && pnpm db:migrate
 ### Analytics Oracle
 
 The oracle reads from the indexer's database (read-only). No schema of its own needs to be created.
+
+---
+
+## 3a. Migration Rollback Decision Matrix
+
+When a migration has been applied but the release is unhealthy, operators must
+choose between three strategies. The choice depends on whether the migration is
+reversible and whether application writes have already landed against the new
+schema.
+
+### Decision matrix
+
+| Scenario                                           | Preconditions                                                                                        | Strategy                                                                                                                          | Verification query                                                                                                                                                                            |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Reversible migration, no post-migration writes** | Migration is additive (new column or index only); no application writes have used the new column yet | **Roll forward** to a fixed release, or revert with the reverse migration script                                                  | `SELECT COUNT(*) FROM <table> WHERE <new_column> IS NOT NULL;` — expect `0` if no writes landed                                                                                               |
+| **Reversible migration, writes already landed**    | New column exists; rows have been written using it before the rollback decision was made             | **Roll forward** only — do not drop the column; existing data would be destroyed                                                  | `SELECT MAX(created_at) FROM <table>;` — compare against the migration timestamp to confirm writes exist                                                                                      |
+| **Destructive or partially applied migration**     | A `DROP COLUMN` or `DROP TABLE` ran, or the migration exited mid-run leaving the schema inconsistent | **Restore from snapshot** — stop writes, restore the last pre-migration backup, replay the indexer from the last clean checkpoint | `SELECT column_name FROM information_schema.columns WHERE table_name = '<table>';` to confirm column presence; `SELECT processed_cursor FROM indexer_state;` to verify the indexer checkpoint |
+
+### Roll-forward procedure
+
+Use roll-forward when the schema is intact and no writes depend on a column
+being absent:
+
+```bash
+# 1. Deploy the fixed release image
+docker compose pull indexer dm-relay analytics-oracle
+docker compose up -d --no-deps indexer dm-relay analytics-oracle
+
+# 2. Apply the corrective migration
+psql "$DATABASE_URL" -f services/indexer/migrations/<NNN>_fix.sql
+
+# 3. Confirm the schema matches the expected snapshot
+psql "$DATABASE_URL" -c "\d+ <table>"
+```
+
+### Restore from snapshot procedure
+
+Use restore when writes have already corrupted the new schema, or when the
+migration is partially applied and the schema is inconsistent:
+
+```bash
+# 1. Stop all services to prevent further writes
+docker compose stop indexer dm-relay analytics-oracle
+
+# 2. Restore the last pre-migration snapshot
+gunzip -c indexer-<snapshot-date>.sql.gz | psql "$DATABASE_URL_INDEXER"
+
+# 3. Set START_LEDGER in .env to the ledger recorded just before the migration
+#    so the indexer re-derives on-chain state from a known clean point
+#    Example:
+#    START_LEDGER=12340000
+
+# 4. Restart services — the indexer backfills from START_LEDGER automatically
+docker compose up -d
+```
+
+> **Effect on writes made after the snapshot.** Any writes that arrived between
+> the snapshot and the restore are lost. The indexer re-derives on-chain data
+> (posts, follows, tips) by replaying Soroban events from `START_LEDGER`, but
+> off-chain data (DM relay messages, oracle attestation cache) is not recovered
+> automatically. Coordinate with users if messages in the restore window are
+> business-critical.
+
+### Checkpoint reconciliation
+
+After a restore, verify the indexer cursor has caught up and dependent services
+agree on the current state:
+
+```sql
+-- Confirm processed_cursor is advancing past the restore point
+SELECT processed_cursor FROM indexer_state;
+
+-- Confirm no ledger gap remains in the events table
+SELECT MAX(ledger_sequence) AS latest_indexed FROM events;
+```
+
+Compare `latest_indexed` against the current Stellar network ledger via the
+Soroban RPC endpoint:
+
+```bash
+curl -s "$STELLAR_RPC_URL/health" | jq '.latestLedger'
+```
+
+The difference should be within your `BACKFILL_ALERT_THRESHOLD` (default
+5 000 ledgers). If the gap is larger, increase `BACKFILL_MAX_DEPTH_LEDGERS`
+temporarily and restart the indexer, then restore it to the default once
+backfill completes.
+
+---
+
+## 3b. Test Network Reset Recovery
+
+Stellar testnet is periodically reset by the Stellar Development Foundation.
+A reset wipes all contract state and account balances, invalidating every
+contract ID, `START_LEDGER` value, and checkpoint the indexer has stored.
+This section describes how to identify a reset, republish deployment metadata,
+and verify that dependent services are healthy on the new network state.
+
+### Identifying a reset
+
+A testnet reset has occurred when any of the following are observed:
+
+| Signal                                                                                          | How to check                                                                                                             |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Indexer log line: `Fatal error` or repeated RPC errors with `ledger sequence not found`         | `docker compose logs indexer --tail 50`                                                                                  |
+| `START_LEDGER` in `.env` or the `staging` environment is higher than the current network ledger | `curl -s "$STELLAR_RPC_URL/health" \| jq '.latestLedger'` — expect a small number (e.g. < 1 000) immediately after reset |
+| `CONTRACT_ID` resolves to nothing on the network                                                | `stellar contract invoke --id "$CONTRACT_ID" --network testnet -- --help` returns `contract not found`                   |
+| Indexer `processed_cursor` does not advance                                                     | `SELECT processed_cursor FROM indexer_state;` stays constant                                                             |
+
+### Recovery checklist
+
+Work through this checklist in order. Each step names its verification.
+
+#### 1. Confirm the reset
+
+```bash
+# Check the current testnet ledger sequence
+curl -s "https://soroban-testnet.stellar.org/health" | jq '.latestLedger'
+# A value well below your stored START_LEDGER confirms a reset
+```
+
+#### 2. Stop all services
+
+```bash
+docker compose stop indexer dm-relay analytics-oracle
+```
+
+#### 3. Redeploy the Linkora contract to testnet
+
+```bash
+# Build the contract
+pnpm --filter contracts build
+
+# Deploy to testnet and capture the new contract ID and deployment ledger
+stellar contract deploy \
+  --wasm target/wasm32-unknown-unknown/release/linkora.wasm \
+  --source <your-testnet-account-secret> \
+  --network testnet \
+  --fee 100000
+# Output example:
+#   Contract ID: CABC...NEW
+#   Deployment ledger: 54321
+```
+
+Record the new `CONTRACT_ID` and `START_LEDGER` (the deployment ledger sequence).
+
+#### 4. Update deployment metadata
+
+**Local / Docker Compose:**
+
+```bash
+# .env
+CONTRACT_ID=CABC...NEW    # from step 3
+START_LEDGER=54321         # from step 3
+```
+
+**Testnet / staging (GitHub Actions environment):**
+
+Update the `CONTRACT_ID` and `START_LEDGER` variables in
+**repo Settings → Environments → staging** to match the new deployment.
+
+#### 5. Clear the indexer database
+
+The old indexed state is invalid against the new network. Drop and recreate the
+indexer schema:
+
+```bash
+# Drop the old schema
+psql "$DATABASE_URL_INDEXER" -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
+
+# Re-apply migrations from scratch
+for f in services/indexer/migrations/*.sql; do
+  psql "$DATABASE_URL_INDEXER" -f "$f"
+done
+```
+
+#### 6. Restart services
+
+```bash
+docker compose up -d
+```
+
+The indexer will begin indexing from the new `START_LEDGER` value. Monitor
+backfill progress:
+
+```bash
+docker compose logs -f indexer | grep -E "processed_cursor|gap|backfill"
+```
+
+#### 7. Reconcile dependent services
+
+**DM relay** — relay messages reference sender/recipient Stellar addresses.
+Addresses on testnet are unaffected by a contract reset (they persist across
+network resets), but any in-flight idempotency keys are stale. Clear them:
+
+```bash
+psql "$DATABASE_URL_DM" -c "TRUNCATE TABLE idempotency_keys;"
+```
+
+**Analytics oracle** — the oracle references `CONTRACT_ID` for on-chain
+attestations. It picks up the new value from its environment variable on
+restart; no additional steps are needed beyond step 4 above.
+
+**App configuration** — if `CONTRACT_ID` is embedded in front-end environment
+variables (`NEXT_PUBLIC_CONTRACT_ID` or equivalent), rebuild and redeploy the
+web and mobile apps.
+
+```bash
+# Web
+cd apps/web && pnpm build && pnpm start
+
+# Mobile — regenerate the Expo build with the updated config
+cd apps/mobile && pnpm expo:build
+```
+
+### Final smoke sequence
+
+Run this sequence after completing all checklist steps to confirm the new
+deployment is healthy end-to-end.
+
+```bash
+# 1. Confirm the indexer has indexed at least one ledger past START_LEDGER
+psql "$DATABASE_URL_INDEXER" -c \
+  "SELECT processed_cursor FROM indexer_state;"
+# processed_cursor should be >= START_LEDGER + 1
+
+# 2. Confirm the events table is being populated (write check)
+psql "$DATABASE_URL_INDEXER" -c \
+  "SELECT COUNT(*), MAX(ledger_sequence) FROM events;"
+# COUNT > 0 confirms writes; MAX should be close to the current network ledger
+
+# 3. Read check — query the indexer API
+curl -s "http://localhost:3000/health/ready" | jq '.status'
+# Expected: "ready"
+
+# 4. Write check — submit a test post via the contract
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source <your-testnet-account-secret> \
+  --network testnet \
+  -- create_post --content "smoke test after reset"
+# Expect a successful transaction hash in the output
+
+# 5. Confirm the new post appears in the indexer
+curl -s "http://localhost:3000/api/posts?limit=1" | jq '.[0].content'
+# Expected: "smoke test after reset"
+```
+
+All five checks passing confirms the reset recovery is complete.
 
 ---
 
@@ -777,6 +1031,8 @@ Apply the same `infra/nginx/nginx.conf` in staging and production. In a Kubernet
 
 ## 8. Monitoring and Alerting
 
+Follow [Local monitoring](local-monitoring.md) to trace one HTTP request into Grafana.
+
 All services emit structured JSON logs via [pino](https://getpino.io). Each log line includes a `service` field for easy filtering.
 
 ### Key log events to alert on
@@ -1187,3 +1443,122 @@ search:
 - `REDIS_URL` is mandatory in production and must point at the same endpoint as
   all other services to share the rate-limit store.
 
+## 12. Release artifact provenance and verification
+
+Keep one record per artifact and deployed target in the deployment run or change
+record. For service images, the build sources are
+[Release — Docker Images](../.github/workflows/release-docker.yml) (Docker Hub
+indexer, DM relay and analytics oracle) and the
+[Publish Docker Images](../.github/workflows/publish-images.yml) and
+[Publish Services](../.github/workflows/publish-services.yml) workflows (GHCR
+notification, search and media). For the Linkora contract WASM, see
+[Deploy Testnet](../.github/workflows/deploy-testnet.yml) and
+[its deployment script](../scripts/deploy_testnet.sh).
+
+### Sample deployment records
+
+Replace the angle-bracket placeholders with values from the actual build and
+deployment. The image and WASM can have different source commits and build runs.
+
+```yaml
+- artifact: container-image
+  image: linkora/indexer
+  release_tag: v1.2.3
+  digest: "sha256:<registry-manifest-or-index-sha256>"
+  source_commit: "<full-image-build-checkout-sha>"
+  build_run: "https://github.com/<owner>/<repo>/actions/runs/<image-run-id>"
+  environment: production
+  deployed_target: "<kube-context>/<namespace>/deployment/linkora-indexer"
+
+- artifact: soroban-wasm
+  file: linkora_contracts.wasm
+  source_ref: release/v1.2.3
+  digest: "sha256:<wasm-file-sha256>"
+  source_commit: "<full-wasm-build-checkout-sha>"
+  build_run: "https://github.com/<owner>/<repo>/actions/runs/<deploy-run-id>"
+  environment: testnet
+  contract_id: "<deployed-Stellar-contract-ID>"
+```
+
+### Verify an image
+
+1. Open the publishing run for the image. Copy the run URL, the full commit
+   SHA used by the checkout step and the tag from the build-and-push step.
+   For manual publishes, use the checked-out commit shown in the run.
+2. Copy the pushed manifest or image-index digest from the build-and-push
+   output. Run `docker buildx imagetools inspect IMAGE@sha256:DIGEST` to
+   confirm that the registry serves it. Inspecting a tag shows where that tag
+   points now. For a multi-platform image, the top-level digest identifies
+   the index, and its manifest list identifies each platform digest. Where
+   available, compare the image's `org.opencontainers.image.revision` label
+   with the build checkout SHA.
+3. Copy the actual environment and target from the deployment record. In
+   Kubernetes, read the workload image reference and the running Pods'
+   `status.containerStatuses[].imageID` in that context and namespace. In
+   Compose, use `docker compose ps -q SERVICE` on the deployed host, then
+   inspect that container and its image's `RepoDigests`. Compare like
+   digests. A runtime can report a platform manifest or image config ID
+   while the deployment pins the index. Use the registry's manifest list
+   and platform manifest to trace those values to the recorded digest.
+
+### Verify Soroban WASM
+
+1. In the deployment run, copy the run URL, checkout SHA and triggering
+   ref. After the build and before upload, run
+   `sha256sum packages/contracts/contracts/linkora-contracts/target/wasm32v1-none/release/linkora_contracts.wasm`
+   from the repo root. Record the hash with the `sha256:` prefix and retain
+   the exact file or the hash in the deployment evidence. If deploying a
+   different build output, hash the file passed to `--wasm`.
+2. Copy `network` and `contract_id` from the run summary or the uploaded
+   `contract-id.json`. The deployment job's GitHub environment is
+   `production`, while its configured Stellar network is `testnet`. Use
+   the Stellar network as the WASM deployment environment in the record.
+   The current contract-ID artifact contains deployment metadata. Capture
+   the WASM hash separately at build time.
+3. On the recorded network, look up the contract instance by its ID in
+   Stellar RPC and read the WASM hash from its executable. Compare the hex
+   hash with the recorded file digest. For an upgraded contract, verify
+   against the record for the upgrade currently on-chain. If the script
+   was given an existing `CONTRACT_ID`, use that deployment’s provenance
+   record. The script skips the WASM build and deployment in that case.
+
+---
+
+## 13. Preview Environment Smoke Test
+
+Run these checks against the same deployed revision before promoting a preview.
+Record the preview URL, deployed commit or image digest, UTC start and end times,
+Stellar network, and contract ID in the promotion record.
+
+### 13.1 Required configuration
+
+| Component | Required configuration                                                                                                                                                                                                                                           |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Web build | Preview values for `NEXT_PUBLIC_INDEXER_URL`, `NEXT_PUBLIC_SOROBAN_RPC_URL`, `NEXT_PUBLIC_NETWORK_PASSPHRASE`, and `NEXT_PUBLIC_CONTRACT_ID`. Set `NEXT_PUBLIC_INDEXER_API_URL` to the preview indexer when checking search.                                     |
+| Indexer   | Preview `DATABASE_URL` with migrations applied, `STELLAR_RPC_URL`, matching `CONTRACT_ID`, and `START_LEDGER` at the contract deployment ledger. Apply the Redis requirements in [§2.4](#24-shared-rate-limiting-redis_url).                                     |
+| Reviewer  | Read-only access to the preview indexer database, a known fixture profile with expected public fields, and a recent indexed event or a planned preview fixture event with a known ledger and transaction hash. Agree on a maximum catch-up time before starting. |
+
+### 13.2 Verification and evidence
+
+| Check             | What to do and capture                                                                                                                                                                                                                                                                                                                           | Sample outcome                                                                                                                                                                                                                                  | Failure owner and logs                                                                                                                                                      |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Browser           | In a clean session open the preview, navigate to `/feed` and the fixture profile, and reload both pages. Capture browser version, route, HTTP status, a screenshot of the fixture, and any failed request or uncaught exception. Check that requests use the preview backends.                                                                   | Pass when the feed renders seeded content, the profile displays the expected username, and both routes reload without an uncaught error. Fail if a route falls back to a localhost backend or renders an error.                                 | Web owner checks browser Console and Network plus preview hosting build/runtime logs. Send indexer HTTP failures to the indexer owner with the request ID if available.     |
+| Indexer freshness | Check `/health/ready` and the stream/backfill fields on `/health`. Capture the RPC `getLatestLedger` sequence, the committed cursor before and after the fixture, and the fixture's presence in the relevant API or indexed projection.                                                                                                          | Pass when readiness returns 200 and the fixture at ledger 125040 appears within the agreed window with cursor ≥ 125040. Fail if readiness returns 200 but the known event never appears. A quiet contract can have a cursor below the RPC head. | Indexer owner checks ingestion, backfill and database logs using the fixture ledger and transaction hash. Escalate an unavailable or stalled RPC to the RPC operator.       |
+| Contract read     | Use [`LinkoraClient.getProfile`](../packages/sdk/src/client.ts) with the preview RPC URL, network passphrase and contract ID, and pass the fixture's Stellar address. The [generated client](../packages/sdk/src/generated/client.ts) simulates the call. Capture the method, fixture address, public field comparison and any simulation error. | Pass when the expected fixture username is returned. Fail on a null fixture, mismatched value or RPC simulation error.                                                                                                                          | Contract deployment owner checks the deployment workflow, network and contract ID, fixture setup and simulation error. Escalate RPC transport failures to the RPC operator. |
+
+Sample the [committed cursor](../services/indexer/migrations/006_indexer_cursor.sql)
+on the preview indexer database with a read-only role. The stream ID is the
+contract ID configured by the [indexer entry point](../services/indexer/src/index.ts).
+
+```bash
+psql "$PREVIEW_INDEXER_READONLY_DSN" -v ON_ERROR_STOP=1 -v contract_id="$CONTRACT_ID" <<'SQL'
+SELECT id, processed_cursor, updated_at
+FROM indexer_cursor
+WHERE id = :'contract_id';
+SQL
+```
+
+Record pass or fail for each check, attach redacted evidence, and assign any
+failed check to the owner above. Repeat failed checks after remediation and
+record the results before promotion. Remove credentials, cookies, and auth
+headers from screenshots, logs, and browser exports.

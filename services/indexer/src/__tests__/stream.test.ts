@@ -6,6 +6,8 @@
  * exponential backoff and that no events are dropped.
  */
 
+import { BackfillCoordinator } from "../services/backfill-coordinator";
+import { getBackfillState, recoverStartupGap } from "../stream";
 import { streamEvents, backfillStartupGap, RawEvent, parseEventIndex, RpcError } from "../stream";
 import { TokenBucket } from "../ratelimit";
 
@@ -403,4 +405,45 @@ describe("backfillStartupGap — 100-ledger gap recovery", () => {
     expect(new Set(ledgers).size).toBe(100);
     expect(fetchCalls).toBeGreaterThan(0);
   });
+});
+
+it("reports only committed startup ledgers during a partial replay and retry", async () => {
+  const starts: number[] = [];
+  const coordinator = new BackfillCoordinator(
+    {
+      batchSize: 5,
+      maxDepthLedgers: 100,
+      rateLimitMs: 0,
+      alertThreshold: 50,
+      gapConfirmationLedgers: 0,
+      circuitBreakerMaxFailures: 3,
+    },
+    async (from, to) => {
+      starts.push(from);
+      return [...makeRawEvents(from, 1), ...makeRawEvents(to, 1)] as RawEvent[];
+    }
+  );
+  const snapshots: ReturnType<typeof getBackfillState>[] = [];
+  const idle = {
+    active: false, fromLedger: null, toLedger: null, lastCommittedLedger: null,
+    processedLedgers: 0, remainingLedgers: 0,
+  };
+  expect(getBackfillState()).toEqual(idle);
+  await recoverStartupGap(coordinator, 101, 105, async () => {
+    snapshots.push(getBackfillState());
+    if (snapshots.length === 1) return 102;
+    if (snapshots.length === 2) throw new Error("transaction rolled back");
+    return 105;
+  }, new AbortController().signal);
+  expect(starts).toEqual([101, 103, 103]);
+  const initial = {
+    active: true, fromLedger: 101, toLedger: 105, lastCommittedLedger: null,
+    processedLedgers: 0, remainingLedgers: 5,
+  };
+  const partial = {
+    ...initial, lastCommittedLedger: 102, processedLedgers: 2, remainingLedgers: 3,
+  };
+  expect(snapshots).toEqual([initial, partial, partial]);
+  expect(coordinator.progress.lastCommittedLedger).toBe(105);
+  expect(getBackfillState()).toEqual(idle);
 });

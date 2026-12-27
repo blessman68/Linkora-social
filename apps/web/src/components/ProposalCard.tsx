@@ -1,6 +1,7 @@
 "use client";
 
-import { VotePanel } from "./VotePanel";
+import { useState } from "react";
+import { Participation } from "./governance/Participation";
 
 export interface Proposal {
   id: string | number;
@@ -10,6 +11,7 @@ export interface Proposal {
   status: "active" | "passed" | "rejected" | "pending" | "executed";
   votesFor: number;
   votesAgainst: number;
+  effectiveQuorum?: number;
   /** The connected user's on-chain vote, when available. */
   userVote?: "for" | "against" | null;
   /** The connected user's voting power for this proposal. */
@@ -32,6 +34,61 @@ function formatDate(dateStr: string | undefined): string {
   if (!dateStr) return "";
   const d = new Date(dateStr);
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString();
+}
+
+/**
+ * Returns an absolute deadline string that includes both the local date/time
+ * and the UTC offset so the deadline is unambiguous across time zones.
+ *
+ * Example: "31 Dec 2025, 23:59 UTC+0" or "31 Dec 2025, 18:59 UTC-5"
+ */
+function formatAbsoluteDeadline(dateStr: string): string {
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return "";
+
+  const datePart = d.toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+  const timePart = d.toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  // Build a compact UTC-offset string, e.g. "UTC+5:30" or "UTC-8"
+  const offsetMinutes = -d.getTimezoneOffset(); // getTimezoneOffset() is negated
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absMinutes = Math.abs(offsetMinutes);
+  const hours = Math.floor(absMinutes / 60);
+  const minutes = absMinutes % 60;
+  const tzLabel = minutes === 0 ? `UTC${sign}${hours}` : `UTC${sign}${hours}:${String(minutes).padStart(2, "0")}`;
+
+  return `${datePart}, ${timePart} ${tzLabel}`;
+}
+
+/**
+ * Returns a human-readable relative countdown (e.g. "2 days left") or null
+ * when the deadline has already passed.
+ */
+function relativeCountdown(dateStr: string, now: Date): string | null {
+  const end = new Date(dateStr);
+  if (Number.isNaN(end.getTime())) return null;
+
+  const diffMs = end.getTime() - now.getTime();
+  if (diffMs <= 0) return null;
+
+  const diffSeconds = Math.floor(diffMs / 1000);
+  if (diffSeconds < 60) return `${diffSeconds}s left`;
+
+  const diffMinutes = Math.floor(diffSeconds / 60);
+  if (diffMinutes < 60) return `${diffMinutes}m left`;
+
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) return `${diffHours}h left`;
+
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays}d left`;
 }
 
 const STATUS_STYLES: Record<Proposal["status"], string> = {
@@ -57,6 +114,12 @@ const STATUS_STYLES: Record<Proposal["status"], string> = {
 export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCardProps) {
   const [localVote, setLocalVote] = useState<"for" | "against" | null>(null);
   const currentVote = localVote ?? proposal.userVote ?? null;
+
+  // Derive whether the proposal has actually expired at render time so an
+  // active-status proposal whose deadline has passed no longer shows a countdown.
+  const now = new Date();
+  const isExpired = proposal.endsAt ? new Date(proposal.endsAt).getTime() <= now.getTime() : false;
+  const effectivelyActive = proposal.status === "active" && !isExpired;
 
   const totalVotes = proposal.votesFor + proposal.votesAgainst;
   const forPct = totalVotes > 0 ? Math.round((proposal.votesFor / totalVotes) * 100) : 0;
@@ -101,9 +164,10 @@ export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCar
 
       {/* Vote bar */}
       <div className="mb-4">
-        <div className="mb-1 flex justify-between text-xs text-[var(--text-muted)]">
-          <span>For · {forPct}%</span>
-          <span>Against · {againstPct}%</span>
+        <Participation total={totalVotes} quorum={proposal.effectiveQuorum} />
+        <div className="mt-3 mb-1 flex flex-wrap justify-between gap-2 text-sm">
+          <span>For: {proposal.votesFor} ({forPct}%)</span>
+          <span>Against: {proposal.votesAgainst} ({againstPct}%)</span>
         </div>
         <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-tertiary)]">
           <div
@@ -116,7 +180,6 @@ export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCar
             aria-label={`${forPct}% votes for`}
           />
         </div>
-        <p className="mt-1 text-xs text-[var(--text-muted)]">{totalVotes} total votes</p>
         {proposal.votingPower !== undefined && (
           <p className="mt-1 text-xs text-[var(--text-muted)]">
             Your voting power: {proposal.votingPower}
@@ -129,7 +192,7 @@ export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCar
         <p className="text-sm text-[var(--text-muted)]" role="status">
           You voted {currentVote}.
         </p>
-      ) : proposal.status === "active" && (
+      ) : effectivelyActive && (
         <div className="flex gap-3">
           <button
             type="button"
@@ -142,7 +205,7 @@ export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCar
             }`}
             aria-pressed={false}
           >
-            ✓ Vote For
+            Vote For
           </button>
           <button
             type="button"
@@ -155,15 +218,44 @@ export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCar
             }`}
             aria-pressed={false}
           >
-            ✗ Vote Against
+            Vote Against
           </button>
         </div>
       )}
 
-      {proposal.endsAt && proposal.status === "active" && (
-        <p className="mt-3 text-xs text-[var(--text-muted)]">
-          Voting ends {formatDate(proposal.endsAt)}
-        </p>
+      {/* Deadline row — absolute datetime + relative countdown or expired notice */}
+      {proposal.endsAt && (
+        <div className="mt-3 text-xs text-[var(--text-muted)]">
+          {effectivelyActive ? (
+            <>
+              {/* Relative countdown only shown while there is time remaining */}
+              {relativeCountdown(proposal.endsAt, now) && (
+                <span className="mr-2 font-medium text-[var(--foreground)]">
+                  {relativeCountdown(proposal.endsAt, now)}
+                </span>
+              )}
+              <span>
+                · Ends{" "}
+                <time
+                  dateTime={new Date(proposal.endsAt).toISOString()}
+                  title={formatAbsoluteDeadline(proposal.endsAt)}
+                >
+                  {formatAbsoluteDeadline(proposal.endsAt)}
+                </time>
+              </span>
+            </>
+          ) : (
+            <span>
+              Ended{" "}
+              <time
+                dateTime={new Date(proposal.endsAt).toISOString()}
+                title={formatAbsoluteDeadline(proposal.endsAt)}
+              >
+                {formatAbsoluteDeadline(proposal.endsAt)}
+              </time>
+            </span>
+          )}
+        </div>
       )}
     </article>
   );

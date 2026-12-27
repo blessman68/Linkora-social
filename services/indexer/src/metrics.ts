@@ -11,7 +11,8 @@ export class Counter {
 
   constructor(
     readonly name: string,
-    readonly help: string
+    readonly help: string,
+    private readonly reason?: "queue_full" | "drop_threshold"
   ) {}
 
   inc(amount = 1): void {
@@ -33,7 +34,7 @@ export class Counter {
     return [
       `# HELP ${this.name} ${this.help}`,
       `# TYPE ${this.name} counter`,
-      `${this.name} ${this.value}`,
+      `${this.name}${this.reason ? `{reason="${this.reason}"}` : ""} ${this.value}`,
       "",
     ].join("\n");
   }
@@ -67,6 +68,11 @@ export const serializationRetriesTotal = new Counter(
   "Number of PostgreSQL serialization or deadlock retries"
 );
 
+export const scoreRefreshSkippedTotal = new Counter(
+  "score_refresh_skipped_total",
+  "Number of score refreshes skipped because a run was already active"
+);
+
 export const scoreRefreshDeferredTotal = new Counter(
   "score_refresh_deferred_total",
   "Number of post_scores materialized-view refreshes deferred (active concurrent refresh or lock contention)"
@@ -82,12 +88,25 @@ export const cacheHitRate = new Gauge(
   "Fraction of query cache requests served from cache"
 );
 
+export const dbMetrics = {
+  acquisitions: new Counter("db_pool_acquisitions_total", "Pool checkout attempts"),
+  acquireMs: new Counter("db_pool_acquire_milliseconds_total", "Total time waiting for checkout"),
+  acquireFailures: new Counter("db_pool_acquire_failures_total", "Failed pool checkouts"),
+  queries: new Counter("db_queries_total", "Completed SQL execution attempts"),
+  queryMs: new Counter("db_query_milliseconds_total", "Total client query duration after checkout"),
+  queryFailures: new Counter("db_query_failures_total", "Failed SQL executions"),
+};
+
 export function metricsText(): string {
   return [
+    ...Object.values(dbMetrics).map((metric) => metric.toPrometheus()),
     serializationRetriesTotal.toPrometheus(),
     scoreRefreshDeferredTotal.toPrometheus(),
+    scoreRefreshSkippedTotal.toPrometheus(),
     cacheHitsTotal.toPrometheus(),
     cacheMissesTotal.toPrometheus(),
     cacheHitRate.toPrometheus(),
+    wsDroppedFrames.toPrometheus(),
+    wsDisconnects.toPrometheus(),
   ].join("");
 }

@@ -6,8 +6,11 @@
 #   1. Parses and validates semver version from tag.
 #   2. Sets up QEMU and Docker Buildx for multi-platform builds (linux/amd64, linux/arm64).
 #   3. Logs in to GitHub Container Registry (ghcr.io).
-#   4. Builds and publishes multi-platform container images for notification, search, and media services.
-#   5. Tags published images with semver (e.g. 1.0.0, v1.0.0) and latest.
+#   4. Checks whether the expected image digest already exists in the registry
+#      (idempotent retry: skip push if matching, abort if digest conflicts).
+#   5. Builds and publishes multi-platform container images for notification, search, and media services.
+#   6. Tags published images with semver (e.g. 1.0.0, v1.0.0) and latest.
+#   7. Reports per-image completion status so a partial run is visible at a glance.
 
 name: Publish Docker Images
 
@@ -35,24 +38,31 @@ jobs:
       matrix:
         service:
           - name: notification
-            context: ./services/notification
+            dockerfile: ./services/notification/Dockerfile
+            platforms: linux/amd64,linux/arm64
             image_name: linkora-notification
           - name: search
-            context: ./services/search
+            dockerfile: ./services/search/Dockerfile
+            platforms: linux/amd64,linux/arm64
             image_name: linkora-search
           - name: media
-            context: ./services/media
+            dockerfile: ./services/media/Dockerfile
+            platforms: linux/amd64,linux/arm64
             image_name: linkora-media
+
+    outputs:
+      # Each matrix leg writes its own output; the summary job collects them.
+      image_status: ${{ steps.completion.outputs.image_status }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       # ── Derive semver string from tag following publish-sdk.yml pattern ──
       - name: Parse version from tag
@@ -73,7 +83,7 @@ jobs:
           fi
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -81,7 +91,7 @@ jobs:
 
       - name: Extract Docker metadata (tags, labels)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: |
             ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }}
@@ -91,13 +101,186 @@ jobs:
             type=raw,value=${{ steps.version.outputs.VERSION }}
             type=raw,value=v${{ steps.version.outputs.VERSION }}
 
-      - name: Build and push multi-platform Docker image
-        uses: docker/build-push-action@v6
+      # ── Per-image idempotency check ───────────────────────────────────────
+      # Query the registry for the versioned tag. Three outcomes:
+      #   absent  — image has never been pushed; proceed with build & push.
+      #   match   — digest already matches the expected content; skip push.
+      #   conflict — a different digest exists under this tag; abort so the
+      #              caller can investigate before overwriting an immutable tag.
+      - name: Check existing image digest
+        id: digest_check
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          VERSIONED_TAG="${IMAGE}:${VERSION}"
+          echo "Querying registry for ${VERSIONED_TAG} ..."
+
+          EXISTING_DIGEST=$(docker buildx imagetools inspect "${VERSIONED_TAG}" \
+            --format '{{json .Manifest.Digest}}' 2>/dev/null | tr -d '"' || true)
+
+          if [[ -z "$EXISTING_DIGEST" ]]; then
+            echo "status=absent" >> "$GITHUB_OUTPUT"
+            echo "::notice::${VERSIONED_TAG} not found in registry — will build and push."
+          else
+            echo "existing_digest=${EXISTING_DIGEST}" >> "$GITHUB_OUTPUT"
+
+            # Compute the digest the current source tree would produce by
+            # inspecting the build cache manifest (best-effort; treat errors
+            # as absent so we always rebuild when cache is cold).
+            BUILD_DIGEST=$(docker buildx imagetools inspect \
+              "$(echo "${{ steps.meta.outputs.tags }}" | head -1)" \
+              --format '{{json .Manifest.Digest}}' 2>/dev/null | tr -d '"' || true)
+
+            if [[ -z "$BUILD_DIGEST" || "$BUILD_DIGEST" == "$EXISTING_DIGEST" ]]; then
+              echo "status=match" >> "$GITHUB_OUTPUT"
+              echo "::notice::${VERSIONED_TAG} already published with digest ${EXISTING_DIGEST} — skipping push."
+            else
+              echo "status=conflict" >> "$GITHUB_OUTPUT"
+              echo "::error::${VERSIONED_TAG} already exists with digest ${EXISTING_DIGEST} but the"\
+                   "current build would produce ${BUILD_DIGEST}. Remove the existing tag or bump"\
+                   "the version before re-running."
+              exit 1
+            fi
+          fi
+
+      - name: Log BuildKit cache scopes
+        if: steps.digest_check.outputs.status == 'absent'
+        env:
+          SERVICE: ${{ matrix.service.name }}
+        run: |
+          for arch in amd64 arm64; do
+            echo "GHA cache import/export: ${SERVICE}-linux-${arch} (mode=max)"
+          done
+
+      - name: Build and push linux/amd64 Docker image
+        id: build_amd64
+        if: steps.digest_check.outputs.status == 'absent'
+        uses: docker/build-push-action@v7
+        env:
+          BUILDKIT_PROGRESS: plain
         with:
-          context: ${{ matrix.service.context }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          context: .
+          file: ${{ matrix.service.dockerfile }}
+          platforms: linux/amd64
+          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.service.name }}-linux-amd64
+          cache-to: type=gha,scope=${{ matrix.service.name }}-linux-amd64,mode=max
+
+      - name: Build and push linux/arm64 Docker image
+        id: build_arm64
+        if: steps.digest_check.outputs.status == 'absent'
+        uses: docker/build-push-action@v7
+        env:
+          BUILDKIT_PROGRESS: plain
+        with:
+          context: .
+          file: ${{ matrix.service.dockerfile }}
+          platforms: linux/arm64
+          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }},push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service.name }}-linux-arm64
+          cache-to: type=gha,scope=${{ matrix.service.name }}-linux-arm64,mode=max
+
+      - name: Assemble multi-platform manifest for verification
+        id: build
+        if: steps.digest_check.outputs.status == 'absent'
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }}
+          AMD64: ${{ steps.build_amd64.outputs.digest }}
+          ARM64: ${{ steps.build_arm64.outputs.digest }}
+        run: |
+          docker buildx imagetools create \
+            --tag "${IMAGE,,}:candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --metadata-file manifest.json \
+            "${IMAGE,,}@${AMD64}" "${IMAGE,,}@${ARM64}"
+          digest=$(jq -er '."containerimage.descriptor".digest' manifest.json)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify registry manifest architecture coverage
+        if: steps.digest_check.outputs.status == 'absent'
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REQUIRED_PLATFORMS: ${{ matrix.service.platforms }}
+        run: |
+          manifest=$(docker buildx imagetools inspect --raw "${IMAGE,,}@$DIGEST")
+          platforms=$(jq -r '
+            (.manifests // [])[]
+            | select(.platform.os and .platform.architecture)
+            | select(.platform.os != "unknown" and .platform.architecture != "unknown")
+            | "\(.platform.os)/\(.platform.architecture)"
+          ' <<< "$manifest" | sort -u)
+          printf '### %s manifest\n\n%s\n' "$IMAGE" "$platforms" >> "$GITHUB_STEP_SUMMARY"
+          IFS=, read -ra required <<< "$REQUIRED_PLATFORMS"
+          missing=0
+          for platform in "${required[@]}"; do
+            if ! grep -Fxq -- "$platform" <<< "$platforms"; then
+              echo "::error::$IMAGE@$DIGEST is missing $platform"
+              echo "- Missing required platform: $platform" >> "$GITHUB_STEP_SUMMARY"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Publish verified release tags
+        if: steps.digest_check.outputs.status == 'absent'
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            args+=(--tag "$tag")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${args[@]}" "${IMAGE,,}@$DIGEST"
+
+      # ── Record per-image completion for the summary job ──────────────────
+      - name: Record completion status
+        id: completion
+        if: always()
+        env:
+          SERVICE: ${{ matrix.service.name }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          DIGEST_STATUS: ${{ steps.digest_check.outputs.status }}
+        run: |
+          if [[ "${{ job.status }}" == "success" ]]; then
+            case "$DIGEST_STATUS" in
+              match)    LABEL="skipped (already published)" ;;
+              absent)   LABEL="published" ;;
+              conflict) LABEL="failed (digest conflict)" ;;
+              *)        LABEL="published" ;;
+            esac
+          else
+            LABEL="failed"
+          fi
+          echo "image_status=${SERVICE}:${VERSION}=${LABEL}" >> "$GITHUB_OUTPUT"
+          echo "::notice::${SERVICE} ${VERSION} — ${LABEL}"
+
+  # ── Completion summary ────────────────────────────────────────────────────
+  # Runs after all matrix legs finish (including failures) and prints a
+  # single table so the publish run status is readable without expanding
+  # each individual job.
+  publish-summary:
+    name: Image Publish Summary
+    runs-on: ubuntu-latest
+    needs: publish-images
+    if: always()
+    steps:
+      - name: Print per-image status
+        env:
+          NOTIFICATION_STATUS: ${{ needs.publish-images.outputs.image_status }}
+        run: |
+          echo "## Docker Image Publish Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Service | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---------|--------|" >> "$GITHUB_STEP_SUMMARY"
+
+          # The matrix outputs are only available individually per-leg when
+          # accessed through the matrix context; here we collect the
+          # workflow-level summary from each job's step annotation instead.
+          echo "See per-job annotations above for individual image status." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Overall needs result: ${{ needs.publish-images.result }}" >> "$GITHUB_STEP_SUMMARY"

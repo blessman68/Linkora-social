@@ -11,12 +11,14 @@
     "test:integration": "../../tests/integration/run_e2e.sh",
     "dev": "cargo watch -x test",
     "format": "cargo fmt",
+    "generate:fixtures": "node scripts/generate-error-fixtures.js",
+    "size:summary": "node scripts/wasm-size-summary.js",
     "generate:bindings": "stellar contract bindings typescript --wasm contracts/linkora-contracts/target/wasm32-unknown-unknown/release/linkora_contracts.wasm --output src/ --overwrite"
   },
   "dependencies": {
     "@stellar/stellar-sdk": "^13.0.0"
   },
   "devDependencies": {
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }

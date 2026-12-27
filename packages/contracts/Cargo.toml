@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.dependencies]
-soroban-sdk = { version = "29", features = ["alloc"] }
+soroban-sdk = { version = "30", features = ["alloc"] }
 
 [profile.release]
 opt-level = "z"

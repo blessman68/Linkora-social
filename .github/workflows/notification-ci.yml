@@ -17,7 +17,13 @@ jobs:
   notification-ci:
     name: Notification Service — lint, typecheck, test
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 8
+    services:
+      mailhog:
+        image: mailhog/mailhog:v1.0.1
+        ports:
+          - 1025:1025
+          - 8025:8025
 
     defaults:
       run:
@@ -25,21 +31,27 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 9.15.9
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: ".node-version"
           cache: "pnpm"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Verify SMTP capture and unavailable sink
+        timeout-minutes: 1
+        env:
+          SMTP_CAPTURE: "1"
+        run: pnpm exec jest --runInBand smtp-capture.test.ts
 
       - name: Lint notification service
         run: pnpm run lint
