@@ -1,3 +1,4 @@
+import { RedisQueryCache } from "./cache";
 /**
  * Linkora Indexer — entry point.
  *
@@ -356,6 +357,7 @@ const gracefulShutdown = new GracefulShutdown({
   scoreRefreshStop: () => scoreRefreshService.stop(),
   detachNotificationDispatcher,
   stopWebhookDispatcher: () => webhookDispatcher.stop(),
+  closeQueryCache: () => queryCache.close(),
   shutdownTimeoutMs: cfg.shutdownTimeoutMs,
   onSignal: (signal) => {
     logger.info({ signal }, "Graceful shutdown initiated");
