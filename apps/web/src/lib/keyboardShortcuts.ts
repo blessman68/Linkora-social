@@ -9,7 +9,7 @@
  */
 
 export interface ShortcutDefinition {
-  /** Ordered list of keys that must be pressed (in sequence for multi-key). */
+  /** Ordered list of keys that must be pressed (Mod indicates a simultaneous chord). */
   readonly keys: readonly string[];
   /** Human-readable description shown in the modal and settings page. */
   readonly label: string;
@@ -19,10 +19,11 @@ export interface ShortcutDefinition {
 
 export const SHORTCUTS: readonly ShortcutDefinition[] = [
   // ── Composition ──────────────────────────────────────────────────────────
-  { keys: ["n"], label: "Open new post composer", group: "Actions" },
-  { keys: ["c"], label: "Open compose modal", group: "Actions" },
-  { keys: ["/"], label: "Focus the global search bar", group: "Actions" },
-  { keys: ["?"], label: "Open keyboard shortcuts help", group: "Actions" },
+  { keys: ["n"], label: "Open new post composer", group: "Writing" },
+  { keys: ["c"], label: "Open compose modal", group: "Writing" },
+  { keys: ["Mod", "Enter"], label: "Submit post in composer", group: "Writing" },
+  { keys: ["/"], label: "Focus the global search bar", group: "Navigation" },
+  { keys: ["?"], label: "Open keyboard shortcuts help", group: "General" },
 
   // ── Navigation ───────────────────────────────────────────────────────────
   { keys: ["g", "f"], label: "Go to Feed", group: "Navigation" },
@@ -34,13 +35,11 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
 ] as const;
 
 /** Groups for ordered rendering in the help modal. */
-export const SHORTCUT_GROUPS = ["Actions", "Navigation", "General"] as const;
+export const SHORTCUT_GROUPS = ["Navigation", "Writing", "General"] as const;
 export type ShortcutGroup = (typeof SHORTCUT_GROUPS)[number];
 
-/**
- * Formats a key sequence for display.
- * e.g. ["g", "f"] → "g f"  |  ["Escape"] → "Esc"
- */
-export function formatKeys(keys: readonly string[]): string {
-  return keys.map((k) => (k === "Escape" ? "Esc" : k)).join(" then ");
+export function formatKeys(keys: readonly string[], modifier = "Control"): string {
+  return keys
+    .map((key) => (key === "Mod" ? modifier : key === "Escape" ? "Esc" : key))
+    .join(keys.includes("Mod") ? " + " : " then ");
 }

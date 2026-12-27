@@ -16,7 +16,7 @@
 
 import React, { useEffect, useRef, type CSSProperties } from "react";
 import { useKeyboardShortcutsContext } from "@/contexts/KeyboardShortcutsContext";
-import { SHORTCUTS, SHORTCUT_GROUPS, formatKeys } from "@/lib/keyboardShortcuts";
+import { ShortcutGroups } from "@/components/ShortcutGroups";
 
 const HEADING_ID = "kbd-modal-title";
 
@@ -124,42 +124,7 @@ export function KeyboardShortcutsModal() {
 
         {/* Shortcut groups */}
         <div style={styles.body}>
-          {SHORTCUT_GROUPS.map((group) => {
-            const groupShortcuts = SHORTCUTS.filter((s) => s.group === group);
-            if (groupShortcuts.length === 0) return null;
-
-            return (
-              <div key={group} style={styles.group}>
-                <p style={styles.groupLabel}>{group}</p>
-                <table style={styles.table} role="table">
-                  <tbody>
-                    {groupShortcuts.map((shortcut) => (
-                      <tr key={shortcut.keys.join("+")} style={styles.row}>
-                        {/* Key badges */}
-                        <td
-                          style={styles.keysCell}
-                          aria-label={`Keys: ${formatKeys(shortcut.keys)}`}
-                        >
-                          {shortcut.keys.map((key, i) => (
-                            <React.Fragment key={key}>
-                              {i > 0 && (
-                                <span style={styles.thenSep} aria-hidden="true">
-                                  then
-                                </span>
-                              )}
-                              <kbd style={styles.kbd}>{key === "Escape" ? "Esc" : key}</kbd>
-                            </React.Fragment>
-                          ))}
-                        </td>
-                        {/* Description */}
-                        <td style={styles.descCell}>{shortcut.label}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            );
-          })}
+          <ShortcutGroups />
         </div>
 
         {/* Footer hint */}
@@ -191,6 +156,7 @@ const styles: Record<string, CSSProperties> = {
     borderRadius: "16px",
     width: "100%",
     maxWidth: "500px",
+    minWidth: 0,
     maxHeight: "85vh",
     overflowY: "auto",
     boxShadow: "0 20px 60px rgba(0,0,0,0.2)",
@@ -231,39 +197,6 @@ const styles: Record<string, CSSProperties> = {
     flexDirection: "column",
     gap: "var(--space-lg, 24px)",
   },
-  group: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "var(--space-sm, 8px)",
-  },
-  groupLabel: {
-    fontSize: "0.7rem",
-    fontWeight: 700,
-    textTransform: "uppercase",
-    letterSpacing: "0.08em",
-    color: "var(--color-primary, #7c3aed)",
-    margin: 0,
-  },
-  table: {
-    width: "100%",
-    borderCollapse: "collapse",
-  },
-  row: {
-    borderBottom: "1px solid var(--color-border, #e5e7eb)",
-  },
-  keysCell: {
-    padding: "10px 0",
-    width: "40%",
-    whiteSpace: "nowrap",
-    display: "table-cell",
-    verticalAlign: "middle",
-  },
-  descCell: {
-    padding: "10px 0 10px 12px",
-    fontSize: "0.875rem",
-    color: "var(--color-text-secondary, #6b7280)",
-    verticalAlign: "middle",
-  },
   kbd: {
     display: "inline-flex",
     alignItems: "center",
@@ -278,11 +211,6 @@ const styles: Record<string, CSSProperties> = {
     fontWeight: 600,
     color: "var(--color-text-primary, #111827)",
     boxShadow: "0 1px 0 var(--color-border-strong, #d1d5db)",
-  },
-  thenSep: {
-    fontSize: "0.7rem",
-    color: "var(--color-text-secondary, #6b7280)",
-    margin: "0 4px",
   },
   footer: {
     padding: "var(--space-md, 16px) var(--space-lg, 24px)",
