@@ -170,21 +170,15 @@ psql $DATABASE_URL -c "DROP TABLE IF EXISTS raw_events_legacy;"
 raw_events_p<lo>_<hi>
 ```
 
-Each bucket spans `<hi> - <lo>` ledgers. The default value is 1 000 000. At
-Stellar mainnet cadence (~1 ledger/5 s) that is ≈ 5.8 M seconds ≈ **67 days
-per partition**.
+Each bucket includes `lo` and excludes `hi`. At five seconds per ledger,
+a million ledgers span about 58 days.
 
 ### Retention / partition-drop job
 
-The `RawEventsRetentionManager` (`src/retention.ts`) runs on a configurable
-`node-cron` schedule (default: every hour at minute 5). On each tick it:
-
-1. Creates the next partition bucket (one bucket ahead of the current cursor),
-   so new writes never fall into the default partition.
-2. Drops any partition whose **entire ledger range** is older than
-   `RAW_EVENTS_RETENTION_LEDGERS` **and** whose every row has been processed
-   (`processed_at IS NOT NULL`). Partitions with unprocessed rows are logged
-   as warnings and skipped.
+See [Inspect raw event retention](../../../docs/indexer/RAW_EVENT_RETENTION.md)
+for read-only queries and a month-boundary example. Each scheduled cycle
+prepares the next bucket and checks fully processed buckets against the
+cutoff with one extra bucket of headroom.
 
 Relevant environment variables (all optional):
 

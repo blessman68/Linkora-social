@@ -27,6 +27,30 @@ const REQUIRED_COLUMNS: ReadonlyArray<{ table: string; column: string; migration
   { table: "posts", column: "content_tsv", migration: "009_posts_fts" },
 ];
 
+// Readiness can inspect the same sentinels as startup without terminating the process.
+export async function schemaMismatch(pool: Pool) {
+  const { rows: tableRows } = await pool.query<{ tablename: string }>(
+    `SELECT tablename FROM pg_tables WHERE schemaname = 'public'`
+  );
+  const existing = new Set(tableRows.map((r) => r.tablename));
+
+  const missingTables = REQUIRED_TABLES.filter((t) => !existing.has(t));
+  if (missingTables.length > 0) return { missingTables };
+
+  for (const { table, column, migration } of REQUIRED_COLUMNS) {
+    const { rows } = await pool.query<{ count: number }>(
+      `SELECT count(*)::int AS count
+         FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name   = $1
+          AND column_name  = $2`,
+      [table, column]
+    );
+    if (!rows[0]?.count) return { table, column, migration };
+  }
+  return null;
+}
+
 /**
  * Verifies that the database schema is up to date before the indexer begins
  * processing events.  Exits the process with a descriptive error if any
@@ -38,41 +62,13 @@ const REQUIRED_COLUMNS: ReadonlyArray<{ table: string; column: string; migration
  * application queries are issued.
  */
 export async function assertSchemaVersion(pool: Pool): Promise<void> {
-  const { rows: tableRows } = await pool.query<{ tablename: string }>(
-    `SELECT tablename FROM pg_tables WHERE schemaname = 'public'`
-  );
-  const existing = new Set(tableRows.map((r) => r.tablename));
-
-  const missingTables = REQUIRED_TABLES.filter((t) => !existing.has(t));
-  if (missingTables.length > 0) {
+  const mismatch = await schemaMismatch(pool);
+  if (mismatch) {
     logger.error(
-      { missingTables },
-      "DB schema is out of date — run migrations before starting the indexer:\n" +
-        "  bash services/indexer/migrate.sh\n" +
-        "  (or: docker compose run --rm migrate)"
+      mismatch,
+      "DB schema is out of date — run bash services/indexer/migrate.sh before starting the indexer"
     );
     process.exit(1);
-  }
-
-  for (const { table, column, migration } of REQUIRED_COLUMNS) {
-    const { rows } = await pool.query<{ count: string }>(
-      `SELECT count(*)::int AS count
-         FROM information_schema.columns
-        WHERE table_schema = 'public'
-          AND table_name   = $1
-          AND column_name  = $2`,
-      [table, column]
-    );
-    if ((rows[0]?.count ?? 0) === 0) {
-      logger.error(
-        { table, column, migration },
-        `DB schema is out of date — column ${table}.${column} is missing (added by ${migration}).\n` +
-          "  Run migrations before starting the indexer:\n" +
-          "  bash services/indexer/migrate.sh\n" +
-          "  (or: docker compose run --rm migrate)"
-      );
-      process.exit(1);
-    }
   }
 
   logger.info(

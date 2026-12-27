@@ -1,4 +1,4 @@
-name: Release — Docker Images
+name: Release - Docker Images
 
 on:
   push:
@@ -19,12 +19,18 @@ jobs:
           - name: indexer
             context: services/indexer
             image: linkora/indexer
+            port: 3000
+            readiness_path: /health/ready
           - name: dm-relay
             context: services/dm-relay
             image: linkora/dm-relay
+            port: 3001
+            readiness_path: /health/ready
           - name: analytics-oracle
             context: services/analytics-oracle
             image: linkora/analytics-oracle
+            port: 4000
+            readiness_path: /health/ready
 
     steps:
       - name: Checkout repository
@@ -43,20 +49,182 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push ${{ matrix.service.name }}
+      - name: Build candidate image
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.service.context }}
-          push: true
-          tags: |
-            ${{ matrix.service.image }}:latest
-            ${{ matrix.service.image }}:v${{ steps.version.outputs.version }}
+          load: true
+          push: false
+          tags: linkora-smoke:${{ matrix.service.name }}-${{ github.run_id }}
           labels: |
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify missing entrypoint fixture blocks advancement
+        env:
+          CANDIDATE_IMAGE: linkora-smoke:${{ matrix.service.name }}-${{ github.run_id }}
+        run: |
+          set +e
+          docker run --rm --entrypoint /missing/linkora-entrypoint "$CANDIDATE_IMAGE" >/dev/null 2>&1
+          status=$?
+          set -e
+
+          if [[ "$status" -eq 0 ]]; then
+            echo "::error::Missing entrypoint fixture unexpectedly started"
+            exit 1
+          fi
+
+          echo "::notice::Missing entrypoint fixture failed as expected (exit $status)"
+
+      - name: Smoke-test candidate image
+        env:
+          CANDIDATE_IMAGE: linkora-smoke:${{ matrix.service.name }}-${{ github.run_id }}
+          SERVICE: ${{ matrix.service.name }}
+          PORT: ${{ matrix.service.port }}
+          READINESS_PATH: ${{ matrix.service.readiness_path }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          network="linkora-smoke-${RUN_ID}-${SERVICE}"
+          postgres="linkora-smoke-postgres-${RUN_ID}-${SERVICE}"
+          redis="linkora-smoke-redis-${RUN_ID}-${SERVICE}"
+          container="linkora-smoke-${RUN_ID}-${SERVICE}"
+          config_file="$(mktemp)"
+          key_file="$(mktemp)"
+          mount_args=()
+
+          cleanup() {
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            docker rm -f "$postgres" "$redis" >/dev/null 2>&1 || true
+            docker network rm "$network" >/dev/null 2>&1 || true
+            rm -f "$config_file" "$key_file"
+          }
+          trap cleanup EXIT
+
+          docker network create "$network" >/dev/null
+          docker run --detach --rm \
+            --name "$postgres" \
+            --network "$network" \
+            --env POSTGRES_USER=linkora \
+            --env POSTGRES_PASSWORD=linkora \
+            --env POSTGRES_DB=linkora \
+            postgres:16-alpine >/dev/null
+          docker run --detach --rm \
+            --name "$redis" \
+            --network "$network" \
+            redis:7-alpine redis-server --save "" --appendonly no >/dev/null
+
+          for attempt in $(seq 1 30); do
+            if docker exec "$postgres" pg_isready -U linkora -d linkora >/dev/null 2>&1; then
+              break
+            fi
+            if [[ "$attempt" -eq 30 ]]; then
+              docker logs "$postgres"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          for attempt in $(seq 1 30); do
+            if docker exec "$redis" redis-cli ping >/dev/null 2>&1; then
+              break
+            fi
+            if [[ "$attempt" -eq 30 ]]; then
+              docker logs "$redis"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          docker exec "$postgres" psql -U linkora -d postgres \
+            -c "CREATE DATABASE linkora_dm_relay;" >/dev/null
+
+          case "$SERVICE" in
+            indexer)
+              cat > "$config_file" <<EOF
+          PORT=$PORT
+          DATABASE_URL=postgresql://linkora:linkora@$postgres:5432/linkora
+          REDIS_URL=redis://$redis:6379
+          STELLAR_RPC_URL=https://soroban-testnet.stellar.org
+          CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4
+          START_LEDGER=0
+          NODE_ENV=production
+          EOF
+              ;;
+            dm-relay)
+              cat > "$config_file" <<EOF
+          PORT=$PORT
+          DATABASE_URL=postgresql://linkora:linkora@$postgres:5432/linkora_dm_relay
+          REDIS_URL=redis://$redis:6379
+          STELLAR_NETWORK=Testnet
+          NODE_ENV=production
+          EOF
+              ;;
+            analytics-oracle)
+              openssl rand -hex 32 > "$key_file"
+              chmod 0644 "$key_file"
+              mount_args=(--volume "$key_file:/run/secrets/oracle-key.hex:ro")
+              cat > "$config_file" <<EOF
+          PORT=$PORT
+          DATABASE_URL=postgresql://linkora:linkora@$postgres:5432/linkora
+          REDIS_URL=redis://$redis:6379
+          SOROBAN_RPC_URL=https://soroban-testnet.stellar.org
+          CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4
+          SECRETS=file:///run/secrets/oracle-key.hex
+          ADMIN_SECRET=smoke-test-only
+          ORACLE_NAME=smoke-test
+          NODE_ENV=production
+          EOF
+              ;;
+            *)
+              echo "::error::Unknown service fixture: $SERVICE"
+              exit 1
+              ;;
+          esac
+
+          docker run --detach --rm \
+            --name "$container" \
+            --network "$network" \
+            --env-file "$config_file" \
+            "${mount_args[@]}" \
+            "$CANDIDATE_IMAGE" >/dev/null
+
+          ready=false
+          for attempt in $(seq 1 60); do
+            if docker exec "$container" curl --fail --silent --show-error \
+              "http://localhost:${PORT}${READINESS_PATH}" >/dev/null; then
+              ready=true
+              break
+            fi
+            if ! docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null | grep -q true; then
+              docker logs "$container"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if [[ "$ready" != true ]]; then
+            echo "::error::$SERVICE did not become ready"
+            docker logs "$container"
+            exit 1
+          fi
+
+          echo "::notice::$SERVICE candidate became ready at $READINESS_PATH"
+
+      - name: Push verified release tags
+        env:
+          IMAGE: ${{ matrix.service.image }}
+          VERSION: ${{ steps.version.outputs.version }}
+          CANDIDATE_IMAGE: linkora-smoke:${{ matrix.service.name }}-${{ github.run_id }}
+        run: |
+          docker tag "$CANDIDATE_IMAGE" "${IMAGE}:latest"
+          docker tag "$CANDIDATE_IMAGE" "${IMAGE}:v${VERSION}"
+          docker push "${IMAGE}:latest"
+          docker push "${IMAGE}:v${VERSION}"
 
       - name: Add release summary
         run: |

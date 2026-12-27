@@ -3,7 +3,7 @@ import { WebSocket } from "ws";
 import { Database, DbMessage } from "./database";
 import { AuthService } from "./auth";
 import { messageAuthMiddleware, addressOwnershipMiddleware } from "./middleware/auth";
-import { validateBody, validateQuery, validateParams } from "./middleware/validate";
+import { validateQuery, validateParams } from "./middleware/validate";
 import {
   SendMessageSchema,
   GetMessagesQuerySchema,
@@ -223,7 +223,6 @@ export function createRouter(database: Database, authService: AuthService): Rout
     messageAuth,
     senderRateLimitMiddleware,
     idempotencyMiddleware(database),
-    validateBody(SendMessageSchema),
     async (req: Request, res: Response) => {
       try {
         const messageData = req.body as z.infer<typeof SendMessageSchema>;

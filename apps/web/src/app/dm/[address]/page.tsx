@@ -8,6 +8,7 @@ import {
   encryptDirectMessage,
   decryptDirectMessage,
   base64ToBytes,
+  bytesToBase64,
   DecryptionError,
 } from "@/lib/dm/crypto";
 import {
@@ -27,20 +28,32 @@ import {
 } from "@/lib/dm/relay";
 import { getDmKey, publishDmKey } from "@/lib/dm/contract";
 
-// ── Types ─────────────────────────────────────────────────────────────────────
-
-interface DecryptedMessage extends RelayMessage {
-  content: string;
-  decryptionFailed: boolean;
-}
-
-// ── Component ─────────────────────────────────────────────────────────────────
+import { mergeMessages, reserveIndex, sendKey, type DecryptedMessage } from "@/lib/dm/messages";
 
 export default function DirectMessagePage() {
-  const params = useParams<{ address: string }>();
-  const recipientAddress = params.address;
-  const router = useRouter();
+  const { address: recipientAddress } = useParams<{ address: string }>();
   const { address: myAddress, connected } = useWallet();
+  return (
+    <Conversation
+      key={JSON.stringify([myAddress, recipientAddress])}
+      myAddress={myAddress}
+      connected={connected}
+      recipientAddress={recipientAddress}
+    />
+  );
+}
+
+function Conversation({
+  myAddress,
+  connected,
+  recipientAddress,
+}: {
+  myAddress: string | null;
+  connected: boolean;
+  recipientAddress: string;
+}) {
+  const router = useRouter();
+  const submitting = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const [messages, setMessages] = useState<DecryptedMessage[]>([]);
@@ -118,20 +131,8 @@ export default function DirectMessagePage() {
 
       const raw = await fetchRelayMessages(myAddress, recipientAddress);
       const decrypted = await decryptMessages(raw, recipientPubKey);
-      setMessages(decrypted);
-
-      // Persist conversation metadata for the DM list
-      if (decrypted.length > 0) {
-        const last = decrypted[decrypted.length - 1];
-        const preview = last.decryptionFailed
-          ? "Message could not be decrypted"
-          : last.content.slice(0, 50);
-        storeConversationMeta(myAddress, recipientAddress, {
-          lastMessagePreview: preview,
-          lastMessageTime: last.timestamp,
-          unreadCount: 0, // mark read since we're viewing the conversation
-        });
-      }
+      setMessages((current) => mergeMessages(current, decrypted));
+      return decrypted;
     } catch (err) {
       setError(`Failed to load messages: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -195,47 +196,92 @@ export default function DirectMessagePage() {
     }
   };
 
-  // ── Send message ──────────────────────────────────────────────────────────
+  useEffect(() => {
+    const last = messages[messages.length - 1];
+    if (!myAddress || !last || last.status) return;
+    storeConversationMeta(myAddress, recipientAddress, {
+      lastMessagePreview: last.decryptionFailed
+        ? "Message could not be decrypted"
+        : last.content.slice(0, 50),
+      lastMessageTime: last.timestamp,
+      unreadCount: 0,
+    });
+  }, [messages, myAddress, recipientAddress]);
 
-  const handleSend = useCallback(
-    async (e: React.FormEvent) => {
-      e.preventDefault();
-      const trimmed = newMessage.trim();
-      if (!myAddress || !trimmed || sending) return;
-
-      const keypair = loadDmKeypair(myAddress);
-      if (!keypair) return;
-
-      setSending(true);
-      setError(null);
-
-      try {
-        const recipientPubKey = await getDmKey(recipientAddress);
-        if (!recipientPubKey) {
-          throw new Error("Recipient has not enabled direct messages yet.");
-        }
-
-        const messageIndex = Date.now();
-        const ciphertext = encryptDirectMessage(
+  async function send(retry?: DecryptedMessage) {
+    const content = retry?.content ?? newMessage.trim();
+    if (!myAddress || !content || submitting.current || (retry && retry.status !== "failed"))
+      return;
+    submitting.current = true;
+    setSending(true);
+    setError(null);
+    let pending: DecryptedMessage | undefined;
+    try {
+      if (retry) {
+        // The original POST may have succeeded despite a lost response.
+        const history = await loadMessages();
+        if (!history || history.some((msg) => sendKey(msg) === sendKey(retry))) return;
+        pending = { ...retry, status: "pending" };
+      } else {
+        const index = await reserveIndex(myAddress, recipientAddress, messages);
+        pending = {
+          id: "local-" + index,
+          sender: myAddress,
+          recipient: recipientAddress,
+          content,
+          message_index: index,
+          ciphertext_b64: "",
+          timestamp: Math.floor(Date.now() / 1000),
+          created_at: new Date().toISOString(),
+          status: "pending",
+          decryptionFailed: false,
+        };
+        setNewMessage("");
+      }
+      const optimistic = pending;
+      setMessages((current) => mergeMessages(current, [optimistic]));
+      if (!pending.ciphertext_b64) {
+        const keypair = loadDmKeypair(myAddress);
+        const publicKey = await getDmKey(recipientAddress);
+        if (!keypair || !publicKey) throw new Error("DM keys unavailable.");
+        const bytes = encryptDirectMessage(
           keypair.privateKey,
-          recipientPubKey,
+          publicKey,
           myAddress,
           recipientAddress,
-          trimmed,
-          messageIndex
+          content,
+          pending.message_index
         );
-
-        await sendRelayMessage(myAddress, recipientAddress, ciphertext, messageIndex);
-        setNewMessage("");
-        await loadMessages();
-      } catch (err) {
-        setError(`Failed to send: ${err instanceof Error ? err.message : String(err)}`);
-      } finally {
-        setSending(false);
+        pending = { ...pending, ciphertext_b64: bytesToBase64(bytes) };
       }
-    },
-    [myAddress, newMessage, recipientAddress, sending, loadMessages]
-  );
+
+      const ack = await sendRelayMessage(
+        myAddress,
+        recipientAddress,
+        base64ToBytes(pending.ciphertext_b64),
+        pending.message_index
+      );
+      setMessages((current) =>
+        mergeMessages(current, [{ ...ack, content, decryptionFailed: false }])
+      );
+      void loadMessages();
+    } catch {
+      if (pending) {
+        const failed: DecryptedMessage = { ...pending, status: "failed" };
+        setMessages((current) => mergeMessages(current, [failed]));
+      } else {
+        setError("Unable to prepare message. Please try again.");
+      }
+    } finally {
+      submitting.current = false;
+      setSending(false);
+    }
+  }
+
+  const handleSend = (event: React.FormEvent) => {
+    event.preventDefault();
+    void send();
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -392,13 +438,10 @@ export default function DirectMessagePage() {
           </div>
         ) : (
           <ul className="space-y-3" aria-label="Messages" role="log" aria-live="polite">
-            {messages.map((msg, idx) => {
+            {messages.map((msg) => {
               const isMe = msg.sender === myAddress;
               return (
-                <li
-                  key={`${msg.id}-${idx}`}
-                  className={`flex ${isMe ? "justify-end" : "justify-start"}`}
-                >
+                <li key={sendKey(msg)} className={`flex ${isMe ? "justify-end" : "justify-start"}`}>
                   <div
                     className={[
                       "max-w-xs rounded-2xl px-4 py-2.5 lg:max-w-md",
@@ -416,6 +459,17 @@ export default function DirectMessagePage() {
                         isMe ? "text-violet-200" : "text-[var(--text-muted)]"
                       }`}
                     >
+                      {msg.status === "pending" && "Sending… "}
+                      {msg.status === "failed" && (
+                        <button
+                          type="button"
+                          className="mr-2 underline"
+                          disabled={sending}
+                          onClick={() => void send(msg)}
+                        >
+                          Send failed · Retry
+                        </button>
+                      )}
                       {new Date(msg.timestamp * 1000).toLocaleTimeString([], {
                         hour: "2-digit",
                         minute: "2-digit",

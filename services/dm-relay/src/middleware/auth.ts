@@ -13,6 +13,7 @@ export function messageAuthMiddleware(authService: AuthService) {
   return (req: Request, res: Response, next: NextFunction): void => {
     try {
       const messageData = SendMessageSchema.parse(req.body);
+      req.body = messageData;
 
       authService.verifyMessageAuth({
         sender: messageData.sender,

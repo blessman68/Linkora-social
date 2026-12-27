@@ -1,6 +1,5 @@
 "use client";
 
-import { useState } from "react";
 import Link from "next/link";
 import { useNotifications, Notification } from "@/hooks/useNotifications";
 import { useWalletContext } from "@/components/WalletProvider";
@@ -143,8 +142,8 @@ function groupByDate(notifications: Notification[]): DateGroup[] {
 
 export default function NotificationsPage() {
   const { address, connected } = useWalletContext();
-  const { notifications, hasMore, markAllRead, markRead, loadMore } = useNotifications();
-  const [markAllReadClicked, setMarkAllReadClicked] = useState(false);
+  const { notifications, hasMore, unreadCount, markAllRead, markRead, loadMore } =
+    useNotifications();
 
   if (!connected || !address) {
     return (
@@ -160,12 +159,9 @@ export default function NotificationsPage() {
     <div className="mx-auto max-w-2xl px-4 py-6 md:py-8">
       <div className="mb-6 flex items-center justify-between">
         <h1 className="text-2xl font-bold text-[var(--foreground)]">Notifications</h1>
-        {notifications.length > 0 && !markAllReadClicked && (
+        {unreadCount > 0 && (
           <button
-            onClick={() => {
-              markAllRead();
-              setMarkAllReadClicked(true);
-            }}
+            onClick={markAllRead}
             className="text-sm font-medium text-violet-400 hover:text-violet-300 transition-colors"
             data-testid="mark-all-read"
           >

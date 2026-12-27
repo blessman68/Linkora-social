@@ -1,50 +1,78 @@
-import { Pool, PoolConfig } from "pg";
+import { performance } from "node:perf_hooks";
+import { Pool, PoolClient, PoolConfig } from "pg";
 import { logger } from "./logger";
+import { dbMetrics } from "./metrics";
 
-/**
- * A `pg.Pool` subclass that measures every query's wall-clock duration and
- * emits a structured warning through the shared logger when the duration
- * exceeds `slowQueryThresholdMs`.
- */
+type ConnectCallback = Parameters<Pool["connect"]>[0];
+
 export class InstrumentedPool extends Pool {
-  private readonly slowQueryThresholdMs: number;
-
-  constructor(slowQueryThresholdMs: number, config?: PoolConfig) {
+  constructor(
+    slowQueryThresholdMs: number,
+    config?: PoolConfig,
+    private readonly now = () => performance.now()
+  ) {
     super(config);
-    this.slowQueryThresholdMs = slowQueryThresholdMs;
-  }
-
-  /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, @typescript-eslint/no-unnecessary-type-constraint */
-  override query<R = any, I = any[]>(...args: any[]): any {
-    const start = Date.now();
-    const queryTextOrConfig = args[0];
-    const sqlSnippet =
-      typeof queryTextOrConfig === "string"
-        ? queryTextOrConfig.slice(0, 120)
-        : "(prepared)";
-    try {
-      const res = (super.query as any)(...args);
-      if (res && typeof res.then === "function") {
-        return res
-          .then((result: any) => {
-            const dur = Date.now() - start;
-            if (dur > this.slowQueryThresholdMs) {
-              logger.warn({ dur, sql: sqlSnippet }, "slow-query");
+    // Install once per physical connection, including clients used in transactions.
+    // Keep pg's own pool.query release and error handling intact.
+    this.on("connect", (client) => {
+      client.query = new Proxy(client.query, {
+        apply: (query, receiver, args) => {
+          const start = this.now();
+          const finish = (error?: unknown) => {
+            const dur = this.now() - start;
+            dbMetrics.queryMs.inc(dur);
+            dbMetrics.queries.inc();
+            if (error) {
+              dbMetrics.queryFailures.inc();
+              logger.error({ dur }, "query-error");
+            } else if (dur > slowQueryThresholdMs) {
+              logger.warn({ dur }, "slow-query");
+            }
+          };
+          const last = args.length - 1;
+          const callback = args[last];
+          if (typeof callback === "function") {
+            args[last] = (error: unknown, ...values: unknown[]) => {
+              finish(error);
+              return callback(error, ...values);
+            };
+          }
+          try {
+            const result: unknown = Reflect.apply(query, receiver, args);
+            if (result instanceof Promise) {
+              result.then(() => finish(), finish);
             }
             return result;
-          })
-          .catch((err: any) => {
-            const dur = Date.now() - start;
-            logger.error({ dur, sql: sqlSnippet, err }, "query-error");
-            throw err;
-          });
-      }
-      return res;
-    } catch (err) {
-      const dur = Date.now() - start;
-      logger.error({ dur, sql: sqlSnippet, err }, "query-error");
-      throw err;
-    }
+          } catch (error) {
+            finish(error);
+            throw error;
+          }
+        },
+      });
+    });
   }
-  /* eslint-enable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, @typescript-eslint/no-unnecessary-type-constraint */
+
+  override connect(): Promise<PoolClient>;
+  override connect(callback: ConnectCallback): void;
+  override connect(callback?: ConnectCallback): Promise<PoolClient> | void {
+    const start = this.now();
+    const record = (error?: unknown) => {
+      const dur = this.now() - start;
+      dbMetrics.acquireMs.inc(dur);
+      dbMetrics.acquisitions.inc();
+      if (error) {
+        dbMetrics.acquireFailures.inc();
+        logger.error({ dur }, "pool-acquire-error");
+      }
+    };
+    if (callback) {
+      return super.connect((error, client, release) => {
+        record(error);
+        callback(error, client, release);
+      });
+    }
+    const result = super.connect();
+    result.then(() => record(), record);
+    return result;
+  }
 }

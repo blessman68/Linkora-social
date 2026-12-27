@@ -28,7 +28,7 @@ groups:
           description: >
             The notification dispatch error rate on {{ $labels.instance }} has
             exceeded 5% for the past 5 minutes
-            (current value: {{ printf "%.1f" (mul $value 100) }}%).
+            (current value: {{ humanizePercentage $value }}).
             Check push-token validity and database connectivity.
           runbook: "https://github.com/ijayabby/Linkora-social/blob/main/docs/deployment.md#monitoring-and-alerting"
 
@@ -122,7 +122,7 @@ groups:
           summary: "Low storage space on volume {{ $labels.volume }} in {{ $labels.env }}"
           description: >
             Persistent volume {{ $labels.volume }} (environment: {{ $labels.env }},
-            mount: {{ $labels.mount }}) has {{ printf "%.1f" (mul $value 100) }}%
+            mount: {{ $labels.mount }}) has {{ humanizePercentage $value }}
             available capacity remaining.
           runbook: "https://github.com/ijayabby/Linkora-social/blob/main/docs/deployment.md#storage-capacity-planning"
 
@@ -142,7 +142,7 @@ groups:
           description: >
             Persistent volume {{ $labels.volume }} (environment: {{ $labels.env }},
             mount: {{ $labels.mount }}) has less than 5% capacity remaining
-            ({{ printf "%.1f" (mul $value 100) }}% remaining). Immediate expansion or cleanup required.
+            ({{ humanizePercentage $value }} remaining). Immediate expansion or cleanup required.
           runbook: "https://github.com/ijayabby/Linkora-social/blob/main/docs/deployment.md#storage-capacity-planning"
 
       # Fire when persistent volume storage growth indicates volume exhaustion within 24 hours.
