@@ -97,6 +97,19 @@ const pendingMap = new Map<string, boolean>();
 const legacyFollowingMap = new Map<string, boolean>();
 
 export const OptimisticStore = {
+  // Only a full refresh replaces the feed. Appending must preserve existing interactions.
+  reconcileFeed(user: string | null, _posts: readonly { id: string | number }[]) {
+    let changed = tipStateMap.size > 0;
+    tipStateMap.clear();
+    for (const key of likeStateMap.keys()) {
+      if (user && key.startsWith(`${user}:`)) {
+        likeStateMap.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) notify();
+  },
+
   setFollowState(key: string, state: FollowState) {
     followStateMap.set(key, state);
     notify();

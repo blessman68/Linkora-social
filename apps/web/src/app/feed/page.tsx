@@ -31,6 +31,35 @@ const networkPassphrase =
 const indexerUrl = process.env.NEXT_PUBLIC_INDEXER_URL || "http://localhost:3001";
 const PAGE_SIZE = 10;
 
+function postTime(post: Post & { created_ledger?: number }) {
+  const raw = post.created_ledger ?? post.created_at ?? post.timestamp ?? 0;
+  return Number.isFinite(Number(raw)) ? Number(raw) : Date.parse(String(raw)) / 1000;
+}
+
+async function fetchPosts(cursor: number | null, author?: string) {
+  const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
+  if (cursor !== null) query.set("cursor", String(cursor));
+  if (author) query.set("author", author);
+  const response = await fetch(`${indexerUrl}/api/posts?${query}`);
+  if (!response.ok) throw new Error("Failed to fetch posts");
+  const data = await response.json();
+  return { posts: (data.posts ?? []) as Post[], more: Boolean(data.has_more) };
+}
+
+async function fetchFollowing(address: string | null, cursor: number | null) {
+  if (!address) return { posts: [], more: false, empty: true };
+  const response = await fetch(`${indexerUrl}/api/follows/${address}/following?limit=100`);
+  if (!response.ok) throw new Error("Failed to fetch following graph");
+  const authors: string[] = (await response.json()).following ?? [];
+  const pages = await Promise.all(authors.map((author) => fetchPosts(cursor, author)));
+  const all = pages.flatMap((page) => page.posts).sort((a, b) => postTime(b) - postTime(a));
+  return {
+    posts: all.slice(0, PAGE_SIZE),
+    more: all.length > PAGE_SIZE || pages.some((page) => page.more),
+    empty: authors.length === 0,
+  };
+}
+
 /* ────────────────────────────────────────────────────────────────────────── */
 /*  Interactive Post Wrapper to bind Optimistic Updates                     */
 /* ────────────────────────────────────────────────────────────────────────── */
@@ -251,9 +280,6 @@ export default function FeedPage() {
           setFollowsNobody(true);
           setLoading(false);
           setLoadingMore(false);
-          // No visible posts — prune all optimistic entries (#1203)
-          OptimisticStore.reconcileFeed(currentUserAddress, []);
-          return;
         }
         setFollowsNobody(false);
 
@@ -317,7 +343,7 @@ export default function FeedPage() {
         fetchExploreFeed(cursorParam, previous, request);
       }
     },
-    [activeTab, fetchExploreFeed, fetchFollowingFeed]
+    [activeTab, currentUserAddress]
   );
 
   // Initial load and tab switching — restore from cache when offline or on mount
@@ -326,6 +352,11 @@ export default function FeedPage() {
     setHasNewPosts(false);
     setFollowsNobody(false);
 
+    request.current++;
+    appending.current = false;
+    setFailedCursor(null);
+    setError(null);
+    setLoadingMore(false);
     const cached = getCache();
     if (cached && cached.posts.length > 0 && isOffline) {
       setPosts(cached.posts);
@@ -342,17 +373,26 @@ export default function FeedPage() {
 
   // Persist scroll position on scroll
   useEffect(() => {
-    if (posts.length === 0) return;
+    if (loading || error || posts.length === 0) return;
     const persistTimer = setTimeout(() => {
       persistFeed({ posts, cursor, hasMore });
     }, 300);
     return () => clearTimeout(persistTimer);
-  }, [posts, cursor, hasMore, persistFeed]);
+  }, [loading, error, posts, cursor, hasMore, persistFeed]);
 
   // Infinite Scroll Sentinel
   const sentinelRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (loading || loadingMore || !hasMore) return;
+    if (
+      loading ||
+      loadingMore ||
+      error ||
+      failedCursor !== null ||
+      isOffline ||
+      !hasMore ||
+      cursor === null
+    )
+      return;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -374,7 +414,7 @@ export default function FeedPage() {
     return () => {
       if (el) observer.unobserve(el);
     };
-  }, [loading, loadingMore, hasMore, posts, loadFeed]);
+  }, [loading, loadingMore, error, failedCursor, isOffline, hasMore, cursor, loadFeed]);
 
   // Scroll to Top FAB
   useEffect(() => {
@@ -637,7 +677,10 @@ export default function FeedPage() {
                     className="bg-red-950/40 border border-red-800 text-red-200 px-4 py-3 rounded-xl mb-4 text-sm"
                     role="alert"
                   >
-                    ⚠️ {error}
+                    ⚠️ {error}{" "}
+                    <button type="button" onClick={handleRefreshFeed}>
+                      Retry
+                    </button>
                   </div>
                 )}
 
@@ -731,7 +774,19 @@ export default function FeedPage() {
                     )}
 
                     {/* Infinite Scroll Sentinel / Loading More */}
-                    {hasMore && (
+                    {failedCursor !== null && (
+                      <div role="alert" className="py-6 text-center">
+                        Could not load more posts.{" "}
+                        <button
+                          type="button"
+                          className="underline"
+                          onClick={() => loadFeed(failedCursor, true)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    )}
+                    {hasMore && failedCursor === null && (
                       <div ref={sentinelRef} className="py-6 text-center">
                         {loadingMore ? (
                           <div className="flex items-center justify-center gap-2">
