@@ -130,7 +130,7 @@ jobs:
 
       - name: Post coverage summary as PR comment
         if: github.event_name == 'pull_request'
-        uses: marocchino/sticky-pull-request-comment@v3
+        uses: marocchino/sticky-pull-request-comment@v4
         with:
           header: coverage-report
           message: |

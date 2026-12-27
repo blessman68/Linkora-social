@@ -1,5 +1,7 @@
 # Indexer data freshness glossary
 
+See [query cache keys and invalidation](QUERY_CACHE.md) for responses that can stay stale after writes.
+
 Use the same network, contract ID, and observation window when comparing
 these signals. Ledger sequences measure progress in ledgers. Timestamps
 measure elapsed wall-clock time.

@@ -22,6 +22,8 @@ beforeEach(() => {
     getNotification: jest.fn(),
     notifications: [],
     hasMore: false,
+    markRead: jest.fn(),
+    addInboxNotification: jest.fn(),
     markAllRead: jest.fn(),
     loadMore: jest.fn(),
   });
@@ -33,8 +35,8 @@ afterEach(() => {
 });
 
 describe("useNotificationBadge", () => {
-  it("starts without a loading state and reads the persisted unread count", async () => {
-    window.localStorage.setItem("linkora:notifications:unread", "4");
+  it("starts without a loading state and reads the wallet provider count", async () => {
+    mockContext.mockReturnValue({ ...mockContext(), unreadCount: 4 });
     const { result } = renderHook(() => useNotificationBadge({ pollIntervalMs: 0 }));
 
     expect(result.current.isLoading).toBe(false);

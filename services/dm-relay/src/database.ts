@@ -3,8 +3,7 @@
  */
 
 import { Pool } from "pg";
-import fs from "fs";
-import path from "path";
+import { runMigrations } from "./migrate";
 import { logger } from "./logger";
 
 export interface DbMessage {
@@ -41,51 +40,12 @@ class Database {
   }
 
   async init(): Promise<void> {
-    await this.runMigrations();
+    await runMigrations(this.pool);
     logger.info("Database initialized successfully");
   }
 
   async ping(): Promise<void> {
     await this.pool.query("SELECT 1");
-  }
-
-  private async runMigrations(): Promise<void> {
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        filename   VARCHAR(255) PRIMARY KEY,
-        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-    `);
-
-    const appliedResult = await this.pool.query(
-      "SELECT filename FROM schema_migrations ORDER BY filename"
-    );
-    const applied = new Set(appliedResult.rows.map((r) => r.filename));
-
-    const migrationsDir = path.resolve(__dirname, "../migrations");
-    const files = fs
-      .readdirSync(migrationsDir)
-      .filter((f) => f.endsWith(".sql"))
-      .sort();
-
-    for (const filename of files) {
-      if (applied.has(filename)) continue;
-
-      const sql = fs.readFileSync(path.join(migrationsDir, filename), "utf-8");
-
-      logger.info({ migration: filename }, "Applying migration");
-      await this.pool.query("BEGIN");
-      try {
-        await this.pool.query(sql);
-        await this.pool.query("INSERT INTO schema_migrations (filename) VALUES ($1)", [filename]);
-        await this.pool.query("COMMIT");
-        logger.info({ migration: filename }, "Migration applied");
-      } catch (error) {
-        await this.pool.query("ROLLBACK");
-        logger.error({ migration: filename, err: error }, "Migration failed");
-        throw error;
-      }
-    }
   }
 
   async insertMessage(
@@ -176,13 +136,30 @@ class Database {
   }
 
   async deleteExpiredMessages(ttlDays: number): Promise<number> {
-    const query = `
-      DELETE FROM dm_messages
-      WHERE created_at < NOW() - $1::integer * INTERVAL '1 day'
-    `;
-
-    const result = await this.pool.query(query, [ttlDays]);
-    return result.rowCount || 0;
+    // Preserve PostgreSQL microseconds across batches, even for rows at the boundary.
+    const { rows } = await this.pool.query<{ cutoff: string }>(
+      "SELECT (NOW() - $1::integer * INTERVAL '1 day')::text AS cutoff",
+      [ttlDays]
+    );
+    const batchSize = 500;
+    let total = 0;
+    while (true) {
+      const result = await this.pool.query(
+        `WITH expired AS (
+           SELECT id FROM dm_messages
+           WHERE created_at < $1::timestamptz
+           ORDER BY created_at, id
+           LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM dm_messages AS messages
+         USING expired WHERE messages.id = expired.id`,
+        [rows[0].cutoff, batchSize]
+      );
+      const deleted = result.rowCount ?? 0;
+      total += deleted;
+      if (deleted < batchSize) return total;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
   }
 
   /**

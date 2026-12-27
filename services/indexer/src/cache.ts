@@ -27,11 +27,14 @@ export function feedCacheKey(filter: string, cursor: string | number): string {
   return `linkora:feed:${filter}:${cursor}`;
 }
 
+const profilePrefix = "linkora:profile:";
+
 export function profileCacheKey(address: string): string {
-  return `linkora:profile:${address}`;
+  return profilePrefix + address;
 }
 
 export class RedisQueryCache implements QueryCache {
+  private readonly pendingProfiles = new Map<string, Promise<unknown>>();
   private readonly client: CacheRedisClient | null;
 
   constructor(redisUrl?: string) {
@@ -46,6 +49,21 @@ export class RedisQueryCache implements QueryCache {
   }
 
   async getOrLoad<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T> {
+    if (!key.startsWith(profilePrefix)) return this.read(key, ttlSeconds, load);
+
+    const pending = this.pendingProfiles.get(key);
+    if (pending) return pending as Promise<T>;
+
+    const read = Promise.resolve().then(() => this.read(key, ttlSeconds, load));
+    this.pendingProfiles.set(key, read);
+    try {
+      return await read;
+    } finally {
+      if (this.pendingProfiles.get(key) === read) this.pendingProfiles.delete(key);
+    }
+  }
+
+  private async read<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T> {
     if (this.client) {
       try {
         const cached = await this.client.get(key);
@@ -81,7 +99,8 @@ export class RedisQueryCache implements QueryCache {
   }
 
   invalidateProfiles(): Promise<void> {
-    return this.invalidatePattern("linkora:profile:*");
+    this.pendingProfiles.clear();
+    return this.invalidatePattern(profilePrefix + "*");
   }
 
   async close(): Promise<void> {

@@ -76,9 +76,11 @@ The tables below list every public function on `LinkoraContract` grouped by modu
 
 ### Pools
 
+See [Managing pool approvals](POOL_ADMINISTRATION.md) for signer requirements and a three-admin example.
+
 | Function                | Auth                  | Inputs                                                                           | Returns                |
 | ----------------------- | --------------------- | -------------------------------------------------------------------------------- | ---------------------- |
-| `create_pool`           | caller (first signer) | `signers: Vec<Address>`, `pool_id: Symbol`, `token: Address`, `threshold: u32`   | `()`                   |
+| `create_pool` | Admin | `admin: Address`, `pool_id: Symbol`, `token: Address`, `initial_admins: Vec<Address>`, `threshold: u32` | `()` |
 | `pool_deposit`          | caller (`depositor`)  | `depositor: Address`, `pool_id: Symbol`, `token: Address`, `amount: i128`        | `()`                   |
 | `pool_withdraw`         | Multi-sig             | `signers: Vec<Address>`, `pool_id: Symbol`, `recipient: Address`, `amount: i128` | `()`                   |
 | `get_pool`              | none                  | `pool_id: Symbol`                                                                | `Option<Pool>`         |
@@ -243,7 +245,8 @@ against another.
 The canonical implementation lives in `packages/types/src/auth.ts` (`buildAuthMessage`,
 `canonicalizeAuthPath`) and is shared by the verifier and the first-party clients. External
 integrators should implement the format below directly — see the
-[migration guide](./MIGRATION_AUTH_V1.md) for a self-contained reference implementation.
+[migration guide](./MIGRATION_AUTH_V1.md) for a self-contained reference implementation
+and the [caller, signer and affected profile glossary](./MIGRATION_AUTH_V1.md#who-authorizes-the-request).
 
 ### Why the `v1:` prefix
 
@@ -743,6 +746,8 @@ await sub.start();
 ---
 
 ### Error Reference
+
+See [Contract error recovery](contract-recovery.md) for client actions across all operations.
 
 | Code | Name                  | Cause                                                        |
 | ---- | --------------------- | ------------------------------------------------------------ |

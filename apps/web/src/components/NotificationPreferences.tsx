@@ -14,7 +14,16 @@ interface PreferencesState {
   masterPushEnabled: boolean;
 }
 
+const pushEvents = [
+  ["newFollowers", "New Followers"],
+  ["likes", "Likes on your posts"],
+  ["commentsReplies", "Comments / Replies"],
+  ["poolTipReceived", "Pool / Tip received"],
+  ["governanceUpdates", "Governance proposal updates"],
+] as const;
+
 export const NotificationPreferences: React.FC = () => {
+  const masterId = React.useId();
   const [preferences, setPreferences] = useState<PreferencesState>({
     newFollowers: true,
     likes: true,
@@ -124,7 +133,7 @@ export const NotificationPreferences: React.FC = () => {
       {/* Browser Native Push Permission Activation */}
       <div className="flex items-center justify-between pb-4 mb-4 border-b border-gray-200 dark:border-gray-700">
         <div>
-          <label className="font-semibold text-gray-800 dark:text-gray-200">
+          <label htmlFor={masterId} className="font-semibold text-gray-800 dark:text-gray-200">
             Enable Browser Push Notifications
           </label>
           <p className="text-xs text-gray-500">
@@ -133,69 +142,37 @@ export const NotificationPreferences: React.FC = () => {
         </div>
         <input
           type="checkbox"
-          className="w-5 h-5 accent-blue-600 cursor-pointer"
+          id={masterId}
+          className="shrink-0 w-5 h-5 accent-blue-600 cursor-pointer"
           checked={preferences.masterPushEnabled}
           onChange={handleMasterPushToggle}
           disabled={loading}
         />
       </div>
 
-      {/* Individual Preference Controls */}
-      <div
-        className={`space-y-4 ${!preferences.masterPushEnabled ? "opacity-50 pointer-events-none" : ""}`}
+      <fieldset
+        disabled={!preferences.masterPushEnabled || loading}
+        className="min-w-0 divide-y divide-gray-200 dark:divide-gray-700"
       >
-        <div className="flex items-center justify-between">
-          <span className="text-sm text-gray-700 dark:text-gray-300">New Followers</span>
-          <input
-            type="checkbox"
-            className="w-4 h-4 accent-blue-500 cursor-pointer"
-            checked={preferences.newFollowers}
-            onChange={() => handleToggle("newFollowers")}
-          />
-        </div>
-
-        <div className="flex items-center justify-between">
-          <span className="text-sm text-gray-700 dark:text-gray-300">Likes on your posts</span>
-          <input
-            type="checkbox"
-            className="w-4 h-4 accent-blue-500 cursor-pointer"
-            checked={preferences.likes}
-            onChange={() => handleToggle("likes")}
-          />
-        </div>
-
-        <div className="flex items-center justify-between">
-          <span className="text-sm text-gray-700 dark:text-gray-300">Comments / Replies</span>
-          <input
-            type="checkbox"
-            className="w-4 h-4 accent-blue-500 cursor-pointer"
-            checked={preferences.commentsReplies}
-            onChange={() => handleToggle("commentsReplies")}
-          />
-        </div>
-
-        <div className="flex items-center justify-between">
-          <span className="text-sm text-gray-700 dark:text-gray-300">Pool / Tip received</span>
-          <input
-            type="checkbox"
-            className="w-4 h-4 accent-blue-500 cursor-pointer"
-            checked={preferences.poolTipReceived}
-            onChange={() => handleToggle("poolTipReceived")}
-          />
-        </div>
-
-        <div className="flex items-center justify-between">
-          <span className="text-sm text-gray-700 dark:text-gray-300">
-            Governance proposal updates
-          </span>
-          <input
-            type="checkbox"
-            className="w-4 h-4 accent-blue-500 cursor-pointer"
-            checked={preferences.governanceUpdates}
-            onChange={() => handleToggle("governanceUpdates")}
-          />
-        </div>
-      </div>
+        <legend className="font-semibold">Browser push alerts</legend>
+        {pushEvents.map(([key, event]) => (
+          <label
+            key={key}
+            className="flex items-center justify-between gap-3 py-3 text-sm text-gray-700 dark:text-gray-300"
+          >
+            <span>
+              {event}
+              <span className="block text-xs">Browser push</span>
+            </span>
+            <input
+              type="checkbox"
+              className="w-4 h-4 shrink-0 accent-blue-500 disabled:cursor-not-allowed"
+              checked={preferences[key]}
+              onChange={() => handleToggle(key)}
+            />
+          </label>
+        ))}
+      </fieldset>
 
       <button
         onClick={saveSettings}

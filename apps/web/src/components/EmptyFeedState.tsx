@@ -15,18 +15,19 @@ export function EmptyFeedState({ variant = "explore" }: EmptyFeedStateProps) {
   if (isFollowingEmpty) {
     return (
       <div className="flex flex-col items-center justify-center py-16 px-4 text-center">
-        <div className="text-8xl mb-6 opacity-50">👥</div>
-        <h2 className="text-2xl font-bold mb-3">Your Feed is Empty</h2>
+        <div aria-hidden="true" className="text-5xl mb-4">
+          👥
+        </div>
+        <h2 className="text-2xl font-bold mb-3">You aren&apos;t following anyone yet</h2>
         <p className="text-[var(--text-muted)] max-w-md mb-8">
-          You&apos;re not following anyone yet. Discover and follow creators to see their posts
-          here.
+          Follow creators to see their posts in your Following feed.
         </p>
         <div className="flex flex-col sm:flex-row gap-4">
           <Link
             href="/explore"
             className="px-6 py-3 bg-violet-600 text-white font-semibold rounded-lg hover:bg-violet-700 transition-colors shadow-lg"
           >
-            Explore Creators
+            Explore creators to follow
           </Link>
           {shouldShowOnboarding() && (
             <Link

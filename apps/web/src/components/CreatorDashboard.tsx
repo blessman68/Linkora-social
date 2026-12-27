@@ -6,8 +6,26 @@ export interface StatCardData {
   id: string;
   label: string;
   value: string | number | null;
+  /**
+   * Percentage change from the previous period, e.g. "12%" or "0%".
+   * Leave undefined (and set comparisonUnavailable) when no prior period
+   * exists. A genuine zero-change value should be passed as "0%" with
+   * deltaPositive omitted or false so it renders differently from the
+   * unavailable state.
+   */
   delta?: string;
+  /**
+   * True when delta is a positive (upward) change. Use false or omit for
+   * a negative or flat change. Ignored when comparisonUnavailable is true.
+   */
   deltaPositive?: boolean;
+  /**
+   * Set to true when no comparison period exists (e.g. the creator's first
+   * reporting period). Renders a "No prior data" label instead of hiding
+   * the badge area entirely, so the absence of a delta cannot be misread
+   * as zero growth.
+   */
+  comparisonUnavailable?: boolean;
   icon: string;
 }
 
@@ -90,22 +108,70 @@ function StatCard({ stat, animationDelay }: { stat: StatCardData; animationDelay
   );
 }
 
+/**
+ * Renders the comparison badge for a stat card.
+ *
+ * Three distinct states are shown so each reads unambiguously:
+ *
+ * 1. comparisonUnavailable — "No prior data" in a neutral muted pill.
+ *    Screen readers hear: "Comparison unavailable — no prior data".
+ *
+ * 2. delta === "0%" (flat change) — "→ 0%" in a neutral grey pill.
+ *    Screen readers hear: "No change, 0 percent".
+ *
+ * 3. Non-zero delta — coloured ▲/▼ badge (existing behaviour).
+ *    Screen readers hear: "Up [n]" / "Down [n]".
+ */
+function ComparisonBadge({ stat }: { stat: StatCardData }) {
+  if (stat.comparisonUnavailable) {
+    return (
+      <span
+        className="rounded-full border border-[var(--border)] bg-[var(--muted)] px-2 py-0.5 text-xs font-medium text-[var(--text-muted)]"
+        aria-label="Comparison unavailable — no prior data"
+        title="No previous period data to compare against"
+      >
+        No prior data
+      </span>
+    );
+  }
+
+  if (stat.delta === undefined) {
+    // No delta provided and not flagged as unavailable — render nothing.
+    return null;
+  }
+
+  const isFlat = stat.delta === "0%" || stat.delta === "0";
+  if (isFlat) {
+    return (
+      <span
+        className="rounded-full border border-[var(--border)] bg-[var(--muted)] px-2 py-0.5 text-xs font-semibold text-[var(--text-muted)]"
+        aria-label="No change, 0 percent"
+      >
+        → 0%
+      </span>
+    );
+  }
+
+  return (
+    <span
+      className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+        stat.deltaPositive
+          ? "bg-[var(--color-success-light)] text-[var(--color-success)]"
+          : "bg-[var(--color-error-light)] text-[var(--color-error)]"
+      }`}
+      aria-label={`${stat.deltaPositive ? "Up" : "Down"} ${stat.delta}`}
+    >
+      {stat.deltaPositive ? "▲" : "▼"} {stat.delta}
+    </span>
+  );
+}
+
 function StatCardContent({ stat }: { stat: StatCardData }) {
   return (
     <>
       <div className="mb-3 flex items-center justify-between">
         <span className="text-2xl" aria-hidden="true">{stat.icon}</span>
-        {stat.delta !== undefined && (
-          <span
-            className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
-              stat.deltaPositive
-                ? "bg-[var(--color-success-light)] text-[var(--color-success)]"
-                : "bg-[var(--color-error-light)] text-[var(--color-error)]"
-            }`}
-          >
-            {stat.deltaPositive ? "▲" : "▼"} {stat.delta}
-          </span>
-        )}
+        <ComparisonBadge stat={stat} />
       </div>
       <p className="text-2xl font-bold text-[var(--foreground)]">{stat.value}</p>
       <p className="mt-1 text-sm text-[var(--text-muted)]">{stat.label}</p>

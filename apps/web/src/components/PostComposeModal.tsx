@@ -25,6 +25,10 @@ const NETWORK_PASSPHRASE =
 const CONTRACT_ID =
   process.env.NEXT_PUBLIC_CONTRACT_ID ?? "CDD6V66I7G2K2TCHWGLD4QIPZ4E47W4T3HLY3W7YJ4NGRRYUDRF6QYLR";
 
+/** Delay (ms) before auto-redirecting after a confirmed post. Long enough for the user to
+ *  read and activate the transaction link, but short enough not to feel stalled. */
+const REDIRECT_DELAY_MS = 4000;
+
 type SubmitStatus = "idle" | "awaiting_signature" | "submitting" | "success" | "error";
 
 interface PostComposeModalProps {
@@ -48,6 +52,8 @@ export function PostComposeModal({ isOpen, onClose, publicKey }: PostComposeModa
     postId: null,
     txHash: null,
   });
+  /** Ref forwarded to the explorer link so it receives focus once the success state is shown. */
+  const txLinkRef = useRef<HTMLAnchorElement>(null);
 
   // Mock users for mentions - in production, this would come from an API
   const mockUsers = [
@@ -70,9 +76,17 @@ export function PostComposeModal({ isOpen, onClose, publicKey }: PostComposeModa
     return () => window.removeEventListener("keydown", handleEscape);
   }, [isOpen, onClose, publishState.status]);
 
+  // Move keyboard focus to the transaction link the moment the success state is shown,
+  // so screen readers announce it and keyboard users can activate it without hunting.
+  useEffect(() => {
+    if (publishState.status === "success" && publishState.txHash && txLinkRef.current) {
+      txLinkRef.current.focus();
+    }
+  }, [publishState.status, publishState.txHash]);
+
   const handleSubmit = useCallback(
     async (content: string, attachments?: File[], poll?: any[]) => {
-      if (!publicKey) return;
+      if (!publicKey) return false;
 
       setPublishState({ status: "awaiting_signature", errorMsg: "", postId: null, txHash: null });
 
@@ -145,7 +159,7 @@ export function PostComposeModal({ isOpen, onClose, publicKey }: PostComposeModa
         setTimeout(() => {
           onClose();
           router.push(`/posts/${newPostId}`);
-        }, 1500);
+        }, REDIRECT_DELAY_MS);
       } catch (err) {
         const message = err instanceof Error ? err.message : "Failed to publish post";
         setPublishState({
@@ -154,6 +168,7 @@ export function PostComposeModal({ isOpen, onClose, publicKey }: PostComposeModa
           postId: null,
           txHash: null,
         });
+        return false;
       }
     },
     [publicKey, onClose, router]
@@ -229,12 +244,14 @@ export function PostComposeModal({ isOpen, onClose, publicKey }: PostComposeModa
               </div>
               {publishState.txHash && (
                 <a
+                  ref={txLinkRef}
                   href={`https://stellar.expert/explorer/testnet/tx/${publishState.txHash}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-green-400 underline text-xs self-start hover:text-green-300 transition-colors"
+                  className="text-green-400 underline text-xs self-start hover:text-green-300 transition-colors focus:outline-none focus:ring-2 focus:ring-green-400 focus:ring-offset-1 rounded"
+                  aria-label={`View transaction ${publishState.txHash.slice(0, 8)}…${publishState.txHash.slice(-6)} on Stellar Expert (opens in new tab)`}
                 >
-                  View on Stellar Expert ↗
+                  View transaction on Stellar Expert ↗
                 </a>
               )}
             </div>

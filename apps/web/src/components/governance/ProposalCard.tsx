@@ -1,5 +1,7 @@
 "use client";
 
+import { Participation } from "@/components/governance/Participation";
+
 /**
  * ProposalCard — displays a single governance proposal.
  *
@@ -263,27 +265,10 @@ export function ProposalCard({
             border: "1px solid var(--color-border)",
           }}
         >
-          <p
-            style={{
-              margin: 0,
-              fontSize: "0.7rem",
-              textTransform: "uppercase",
-              letterSpacing: "0.05em",
-              color: "var(--text-muted)",
-            }}
-          >
-            Effective Quorum
-          </p>
-          <p
-            style={{
-              margin: "0.25rem 0 0",
-              fontSize: "1.05rem",
-              fontWeight: 600,
-              color: "var(--foreground)",
-            }}
-          >
-            {p.effectiveQuorum}
-          </p>
+          <Participation
+            total={p.votes_for + p.votes_against}
+            quorum={p.effectiveQuorum}
+          />
         </div>
       </div>
 

@@ -241,22 +241,51 @@ async function fetchEventsResilient(
 /** State exposed on /health for monitoring startup backfill progress. */
 export interface BackfillState {
   active: boolean;
-  fromLedger?: number;
-  toLedger?: number;
-  processedLedgers?: number;
+  fromLedger: number | null;
+  toLedger: number | null;
+  lastCommittedLedger: number | null;
+  processedLedgers: number;
+  remainingLedgers: number;
 }
 
-let _backfillState: BackfillState = { active: false };
+// Only the startup run owns this view. The same coordinator also handles
+// live gaps, and its fetch adapter can subdivide one uncommitted batch.
+let startup: BackfillCoordinator | undefined;
 
 export function getBackfillState(): BackfillState {
-  return _backfillState;
+  const progress = startup?.progress;
+  if (!progress || progress.status !== "backfilling") {
+    return {
+      active: false, fromLedger: null, toLedger: null, lastCommittedLedger: null,
+      processedLedgers: 0, remainingLedgers: 0,
+    };
+  }
+  return {
+    active: true,
+    fromLedger: progress.fromLedger ?? null,
+    toLedger: progress.toLedger ?? null,
+    lastCommittedLedger: progress.lastCommittedLedger ?? null,
+    processedLedgers: progress.processedLedgers,
+    remainingLedgers: Math.max(0, progress.totalLedgers - progress.processedLedgers),
+  };
 }
 
-/**
- * Explicitly backfill the gap between `fromLedger` and `toLedger` using the
- * same resilient fetcher as mid-stream gap backfill. Called on startup when
- * the processed cursor lags behind the RPC's current ledger.
- */
+export async function recoverStartupGap(
+  coordinator: BackfillCoordinator,
+  fromLedger: number,
+  toLedger: number,
+  processBatch: BatchProcessor,
+  signal: AbortSignal
+): Promise<boolean> {
+  startup = coordinator;
+  try {
+    return await coordinator.recoverGap(fromLedger, toLedger, processBatch, signal);
+  } finally {
+    startup = undefined;
+  }
+}
+
+/** Fetch bounded RPC pages for a coordinator batch or reconciliation replay. */
 export async function backfillStartupGap(
   config: Pick<
     StreamConfig,
@@ -279,18 +308,6 @@ export async function backfillStartupGap(
     backoffMaxMs: config.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS,
   };
 
-  const totalLedgers = toLedger - fromLedger + 1;
-  _backfillState = { active: true, fromLedger, toLedger, processedLedgers: 0 };
-  console.log(
-    JSON.stringify({
-      metric: "startup_backfill_begin",
-      contractId: config.contractId,
-      fromLedger,
-      toLedger,
-      totalLedgers,
-    })
-  );
-
   const BATCH_SIZE = 100; // bounded batch of ledgers per fetchRange call
   let current = fromLedger;
   while (current <= toLedger && !signal.aborted) {
@@ -304,29 +321,10 @@ export async function backfillStartupGap(
       batchTo,
       signal
     );
-    if (events.length > 0) {
-      await processBatch(events);
-    }
-    const done = batchTo - fromLedger + 1;
-    _backfillState = { active: true, fromLedger, toLedger, processedLedgers: done };
-    console.log(
-      JSON.stringify({
-        metric: "startup_backfill_progress",
-        processedLedgers: done,
-        totalLedgers,
-      })
-    );
+    if (signal.aborted) return;
+    if (events.length > 0) await processBatch(events);
     current = batchTo + 1;
   }
-
-  _backfillState = { active: false, fromLedger, toLedger, processedLedgers: totalLedgers };
-  console.log(
-    JSON.stringify({
-      metric: "startup_backfill_complete",
-      fromLedger,
-      toLedger,
-    })
-  );
 }
 
 /**

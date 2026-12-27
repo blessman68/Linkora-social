@@ -82,10 +82,10 @@ export function renderNotificationTemplate(
   type: string,
   context: Record<string, string | undefined> = {}
 ): { subject: string; text: string; html: string } {
-  const username = context["username"] ?? "Someone";
-  const amount = context["amount"] ?? "an amount";
-  const postTitle = context["postTitle"] ?? "a post";
-  const proposalTitle = context["proposalTitle"] ?? "a proposal";
+  const username = context["username"]?.trim() || "Someone";
+  const amount = context["amount"]?.trim();
+  const postTitle = context["postTitle"]?.trim() || context["postExcerpt"]?.trim();
+  const proposalTitle = context["proposalTitle"]?.trim();
 
   let subject = "";
   let text = "";
@@ -97,23 +97,23 @@ export function renderNotificationTemplate(
       break;
     case "like":
       subject = `${username} liked your post`;
-      text = `${username} liked your post ${postTitle}`;
+      text = postTitle ? `${subject}: ${postTitle}` : subject;
       break;
     case "comment":
       subject = `${username} commented on your post`;
-      text = `${username} commented on ${postTitle}`;
+      text = postTitle ? `${subject}: ${postTitle}` : subject;
       break;
     case "mention":
       subject = `${username} mentioned you`;
-      text = `${username} mentioned you in ${postTitle}`;
+      text = postTitle ? `${subject} in ${postTitle}` : subject;
       break;
     case "tip":
       subject = `${username} sent you a tip`;
-      text = `${username} sent you ${amount}`;
+      text = amount ? `${username} sent you ${amount}` : subject;
       break;
     case "governance":
-      subject = `Governance update: ${proposalTitle}`;
-      text = `There is an update on ${proposalTitle}`;
+      subject = proposalTitle ? `Governance update: ${proposalTitle}` : "Governance update";
+      text = proposalTitle ? `There is an update on ${proposalTitle}` : subject;
       break;
     default:
       subject = `Notification from Linkora`;

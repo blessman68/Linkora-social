@@ -45,7 +45,7 @@ import { Server as HttpServer } from "http";
 import { WebSocketServer, WebSocket, RawData } from "ws";
 import { Keypair } from "@stellar/stellar-sdk";
 import { EventBus, BusEvent, ALL_EVENTS } from "./bus";
-import { TokenBucket, wsRateLimiterFromEnv, wsMaxMessageBytesFromEnv } from "./ratelimit";
+import { ClientBuckets, TokenBucket, wsRateLimiterFromEnv, wsMaxMessageBytesFromEnv } from "./ratelimit";
 import { logger } from "./logger";
 
 // ── Close codes (RFC 6455) ────────────────────────────────────────────────────
@@ -135,7 +135,6 @@ export interface WsHandle {
 interface ClientState {
   isAlive: boolean;
   types: Set<string> | null;
-  bucket: TokenBucket;
   rateViolations: number;
 
   // Auth
@@ -253,6 +252,7 @@ export function attachWebSocketServer(
     opts.backpressure?.maxDropsBeforeDisconnect ?? DEFAULT_MAX_DROPS_BEFORE_DISCONNECT;
 
   const createBucket = opts.rateLimit?.createBucket ?? wsRateLimiterFromEnv;
+  const buckets = new ClientBuckets<WebSocket>(createBucket);
   const maxRateViolations = opts.rateLimit?.maxViolations ?? DEFAULT_MAX_RATE_VIOLATIONS;
 
   const wss = new WebSocketServer({ server: httpServer, path, maxPayload: maxPayloadBytes });
@@ -262,7 +262,6 @@ export function attachWebSocketServer(
     const state: ClientState = {
       isAlive: true,
       types: null,
-      bucket: createBucket(),
       rateViolations: 0,
       address: null,
       authDeadlineTimer: null,
@@ -303,7 +302,7 @@ export function attachWebSocketServer(
         return;
       }
 
-      if (!state.bucket.tryRemove()) {
+      if (!buckets.tryRemove(ws)) {
         state.rateViolations += 1;
         if (state.rateViolations > maxRateViolations) {
           ws.close(CLOSE_POLICY_VIOLATION, "rate limit exceeded");
@@ -318,12 +317,14 @@ export function attachWebSocketServer(
 
     ws.on("close", () => {
       cleanup(state);
+      buckets.delete(ws);
       clients.delete(ws);
     });
 
     ws.on("error", (err) => {
       logger.debug({ err: (err as Error).message }, "[ws] socket error");
       cleanup(state);
+      buckets.delete(ws);
       clients.delete(ws);
     });
   });
@@ -351,9 +352,11 @@ export function attachWebSocketServer(
 
   // ── Heartbeat ───────────────────────────────────────────────────────────────
   const heartbeat = setInterval(() => {
+    buckets.sweep();
     for (const [ws, state] of clients) {
       if (!state.isAlive) {
         cleanup(state);
+        buckets.delete(ws);
         clients.delete(ws);
         ws.terminate();
         continue;
