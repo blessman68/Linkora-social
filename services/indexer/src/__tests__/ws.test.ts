@@ -12,6 +12,8 @@
  *     disconnects if too far behind.
  */
 
+import { EventEmitter } from "events";
+import { metricsText, wsDroppedFrames, wsDisconnects } from "../metrics";
 import http from "http";
 import { createHash } from "crypto";
 import { AddressInfo } from "net";
@@ -605,4 +607,45 @@ describe("WebSocket outbound backpressure", () => {
 
     client.close();
   });
+});
+
+it("counts only slow peer evictions and one threshold disconnect", async () => {
+  const bus = new EventBus();
+  const handle = attachWebSocketServer(http.createServer(), bus, {
+    auth: { required: false },
+    backpressure: { sendQueueDepth: 1, maxDropsBeforeDisconnect: 1 },
+  });
+  const peer = (slow: boolean) =>
+    Object.assign(new EventEmitter(), {
+      readyState: WebSocket.OPEN,
+      send: jest.fn((_frame: string, done: () => void) => {
+        if (!slow) done();
+      }),
+      close: jest.fn(),
+    });
+  const slow = peer(true);
+  const healthy = peer(false);
+  wsDroppedFrames.reset();
+  wsDisconnects.reset();
+  try {
+    for (const socket of [slow, healthy]) {
+      handle.wss.emit("connection", socket as unknown as WebSocket, {} as http.IncomingMessage);
+    }
+    // One in flight, one queued, then one eviction at the allowed limit.
+    for (let i = 1; i <= 3; i++) bus.publish(busEvent("PostCreated", i));
+    expect(wsDroppedFrames.getValue()).toBe(1);
+    expect(wsDisconnects.getValue()).toBe(0);
+    bus.publish(busEvent("PostCreated", 4));
+    bus.publish(busEvent("PostCreated", 5));
+    expect(slow.close).toHaveBeenCalledTimes(1);
+    expect(healthy.close).not.toHaveBeenCalled();
+    expect(healthy.send).toHaveBeenCalledTimes(5);
+    healthy.emit("close");
+    expect(metricsText()).toContain('ws_dropped_frames_total{reason="queue_full"} 2\n');
+    expect(metricsText()).toContain('ws_disconnects_total{reason="drop_threshold"} 1\n');
+  } finally {
+    await handle.close();
+    wsDroppedFrames.reset();
+    wsDisconnects.reset();
+  }
 });

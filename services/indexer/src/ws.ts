@@ -47,6 +47,7 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { EventBus, BusEvent, ALL_EVENTS } from "./bus";
 import { ClientBuckets, TokenBucket, wsRateLimiterFromEnv, wsMaxMessageBytesFromEnv } from "./ratelimit";
 import { logger } from "./logger";
+import { wsDroppedFrames, wsDisconnects } from "./metrics";
 
 // ── Close codes (RFC 6455) ────────────────────────────────────────────────────
 
@@ -189,6 +190,7 @@ function enqueue(
   if (state.sendQueue.length >= maxDepth) {
     state.sendQueue.shift(); // head-drop
     state.droppedFrames += 1;
+    wsDroppedFrames.inc();
     if (state.droppedFrames > maxDrops) {
       return false;
     }
@@ -343,6 +345,9 @@ export function attachWebSocketServer(
           { drops: state.droppedFrames, address: state.address },
           "[ws] disconnecting client: too many dropped frames"
         );
+        wsDisconnects.inc();
+        cleanup(state);
+        clients.delete(ws);
         ws.close(CLOSE_POLICY_VIOLATION, "too far behind");
         continue;
       }
