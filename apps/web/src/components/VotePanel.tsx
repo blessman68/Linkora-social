@@ -1,5 +1,6 @@
 "use client";
 
+import { VoteChoice } from "./governance/VoteChoice";
 import { useState } from "react";
 import { LinkoraClient, type QueueSigner } from "linkora-sdk";
 import { useWalletContext } from "@/components/WalletProvider";
@@ -30,18 +31,20 @@ function makeFreighterSigner(): QueueSigner {
   };
 }
 
-export function VotePanel({ proposalId, onVote, disabled = false }: VotePanelProps) {
+export function VotePanel(props: VotePanelProps) {
+  return <ProposalVote key={String(props.proposalId)} {...props} />;
+}
+
+function ProposalVote({ proposalId, onVote, disabled = false }: VotePanelProps) {
   const { address } = useWalletContext();
   const { notify } = useTxToast();
   const [localVote, setLocalVote] = useState<"for" | "against" | null>(null);
   const [isVoting, setIsVoting] = useState(false);
-  const [pendingVote, setPendingVote] = useState<"for" | "against" | null>(null);
 
   const handleVote = async (direction: "for" | "against") => {
     if (disabled || isVoting || localVote !== null) return;
 
     setIsVoting(true);
-    setPendingVote(direction);
     notify({ status: "pending" });
     try {
       if (!address) throw new Error("Connect your wallet before voting.");
@@ -68,7 +71,6 @@ export function VotePanel({ proposalId, onVote, disabled = false }: VotePanelPro
       return;
     } finally {
       setIsVoting(false);
-      setPendingVote(null);
     }
 
     try {
@@ -107,40 +109,12 @@ export function VotePanel({ proposalId, onVote, disabled = false }: VotePanelPro
   );
 
   return (
-    <div className="space-y-3">
-      <div className="flex gap-3" role="group" aria-label={`Vote on proposal ${proposalId}`}>
-        <button
-          type="button"
-          onClick={() => void handleVote("for")}
-          disabled={buttonsDisabled}
-          className={`flex-1 rounded-lg border px-4 py-2 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-            localVote === "for"
-              ? "border-[var(--color-success)] bg-[var(--color-success-light)] text-[var(--color-success)]"
-              : "border-[var(--border)] text-[var(--foreground)] hover:border-[var(--color-success)]/60 hover:text-[var(--color-success)]"
-          }`}
-          aria-pressed={localVote === "for"}
-        >
-          {pendingVote === "for" ? votingLabel : "Vote For"}
-        </button>
-        <button
-          type="button"
-          onClick={() => void handleVote("against")}
-          disabled={buttonsDisabled}
-          className={`flex-1 rounded-lg border px-4 py-2 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-            localVote === "against"
-              ? "border-[var(--color-error)] bg-[var(--color-error-light)] text-[var(--color-error)]"
-              : "border-[var(--border)] text-[var(--foreground)] hover:border-[var(--color-error)]/60 hover:text-[var(--color-error)]"
-          }`}
-          aria-pressed={localVote === "against"}
-        >
-          {pendingVote === "against" ? votingLabel : "Vote Against"}
-        </button>
-      </div>
-      {localVote && (
-        <p className="text-sm text-[var(--text-muted)]" role="status">
-          You voted {localVote}.
-        </p>
-      )}
-    </div>
+    <VoteChoice
+      proposalId={proposalId}
+      disabled={buttonsDisabled}
+      confirmed={localVote}
+      pending={isVoting && votingLabel}
+      onConfirm={handleVote}
+    />
   );
 }

@@ -52,13 +52,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               <NotificationsProvider>
                 <TxToastProvider>
                   <KeyboardShortcutsProvider>
-                    <KeyboardShortcutsModal />
                     <NavBar />
                     <main id="main-content" tabIndex={-1} className="pb-safe md:pb-0">
                       {children}
                     </main>
                     <GuidedTour />
                     <TxToast />
+                    <KeyboardShortcutsModal />
                   </KeyboardShortcutsProvider>
                 </TxToastProvider>
               </NotificationsProvider>

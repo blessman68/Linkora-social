@@ -1,5 +1,11 @@
-import { NotificationPayload } from '../types';
 import { renderTemplate } from '../templates';
+
+interface EmailPayload {
+  recipient: string;
+  subject?: string;
+  template: string;
+  data?: Record<string, unknown>;
+}
 
 export interface EmailChannelConfig {
   resendApiKey?: string;
@@ -11,6 +17,7 @@ export interface EmailChannelConfig {
     user?: string;
     pass?: string;
     secure?: boolean;
+    timeoutMs?: number;
   };
 }
 
@@ -20,11 +27,8 @@ function buildUnsubscribeUrl(baseUrl: string, recipient: string): string {
   return url.toString();
 }
 
-function buildHtml(payload: NotificationPayload, unsubscribeUrl: string): string {
-  const body = renderTemplate(payload.template, payload.data);
-  return `${body}\n<hr />\n<p style="font-size:12px;color:#888">
-  <a href="${unsubscribeUrl}">Unsubscribe</a> from these notifications.
-</p>`;
+function buildHtml(payload: EmailPayload, unsubscribeUrl: string): string {
+  return renderTemplate(payload.template, payload.data, unsubscribeUrl).html;
 }
 
 async function sendViaResend(
@@ -60,6 +64,9 @@ async function sendViaSmtp(
   const nodemailer = await import('nodemailer');
   const transporter = nodemailer.createTransport({
     host: smtp.host,
+    connectionTimeout: smtp.timeoutMs,
+    greetingTimeout: smtp.timeoutMs,
+    socketTimeout: smtp.timeoutMs,
     port: smtp.port,
     secure: smtp.secure ?? smtp.port === 465,
     auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined,
@@ -69,7 +76,7 @@ async function sendViaSmtp(
 }
 
 export async function sendEmail(
-  payload: NotificationPayload,
+  payload: EmailPayload,
   config: EmailChannelConfig,
 ): Promise<void> {
   const recipient = payload.recipient;
@@ -77,24 +84,11 @@ export async function sendEmail(
   const unsubscribeUrl = buildUnsubscribeUrl(config.unsubscribeBaseUrl, recipient);
   const html = buildHtml(payload, unsubscribeUrl);
 
-  try {
-    if (config.resendApiKey) {
-      await sendViaResend(config.resendApiKey, config.fromAddress, recipient, subject, html);
-      return;
-    }
-
-    if (config.smtp) {
-      await sendViaSmtp(config.smtp, config.fromAddress, recipient, subject, html);
-      return;
-    }
-
-    throw new Error('No email transport configured: set RESEND_API_KEY or SMTP settings');
-  } catch (error) {
-    // Log delivery errors without crashing the dispatcher.
-    console.error('[email] delivery failed', {
-      recipient,
-      template: payload.template,
-      error: error instanceof Error ? error.message : String(error),
-    });
+  if (config.resendApiKey) {
+    return sendViaResend(config.resendApiKey, config.fromAddress, recipient, subject, html);
   }
+  if (config.smtp) {
+    return sendViaSmtp(config.smtp, config.fromAddress, recipient, subject, html);
+  }
+  throw new Error('No email transport configured: set RESEND_API_KEY or SMTP settings');
 }

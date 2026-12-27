@@ -9,6 +9,7 @@ import { FeeTooltip } from "@/components/ui/FeeTooltip";
 
 interface DepositTabProps {
   pool: PoolData;
+  availableBalance?: bigint | null;
   tokenMeta: TokenMeta | null;
   currentUser: string;
   contractAddress: string;
@@ -19,6 +20,7 @@ const AMOUNT_RE = /^\d*\.?\d*$/;
 
 export function DepositTab({
   pool,
+  availableBalance,
   tokenMeta,
   currentUser,
   contractAddress,
@@ -43,28 +45,32 @@ export function DepositTab({
       try {
         const parsed = parseTokenAmount(val, decimals);
         if (parsed <= BigInt(0)) return "Amount must be greater than 0";
+        if (availableBalance != null && parsed > availableBalance) {
+          return `Insufficient balance. You need ${formatTokenAmount(parsed - availableBalance, decimals)} ${symbol} more.`;
+        }
       } catch {
         return "Invalid amount";
       }
       return null;
     },
-    [decimals, hasPrecision]
+    [availableBalance, decimals, hasPrecision, symbol]
   );
   const amountError = amount || !hasPrecision ? validateAmount(amount) : null;
 
   const handleAmountChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
     if (!AMOUNT_RE.test(val) && val !== "") return;
+    if (status === "error") reset();
     setAmount(val);
   };
 
   const handleSubmit = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
-      if (isSubmitting || !hasPrecision || validateAmount(amount)) return;
+      if (isSubmitting || availableBalance === undefined || !hasPrecision || validateAmount(amount)) return;
       await deposit(currentUser, pool.pool_id, pool.token, amount, decimals, contractAddress);
     },
-    [amount, validateAmount, deposit, currentUser, pool, decimals, contractAddress, hasPrecision, isSubmitting]
+    [amount, availableBalance, validateAmount, deposit, currentUser, pool, decimals, contractAddress, hasPrecision, isSubmitting]
   );
 
   const handleReset = () => {
@@ -132,12 +138,19 @@ export function DepositTab({
                   ...styles.input,
                   ...(amountError ? styles.inputError : {}),
                 }}
-                aria-describedby={amountError ? "deposit-amount-error" : undefined}
+                aria-describedby={amountError ? "deposit-balance deposit-amount-error" : "deposit-balance"}
                 aria-invalid={!!amountError}
                 autoComplete="off"
               />
               <span style={styles.inputSuffix}>{symbol}</span>
             </div>
+            <p id="deposit-balance" style={styles.infoLabel} role="status">
+              {!hasPrecision || availableBalance === null
+                ? "Wallet balance unavailable"
+                : availableBalance === undefined
+                  ? "Checking wallet balance…"
+                  : `Available: ${formatTokenAmount(availableBalance, decimals)} ${symbol}`}
+            </p>
             {amountError && (
               <p id="deposit-amount-error" style={styles.fieldError} role="alert">
                 {amountError}
@@ -182,10 +195,10 @@ export function DepositTab({
 
           <button
             type="submit"
-            disabled={isSubmitting || !amount || !!amountError}
+            disabled={isSubmitting || availableBalance === undefined || !amount || !!amountError}
             style={{
               ...styles.submitBtn,
-              ...(isSubmitting || !amount || !!amountError ? styles.submitBtnDisabled : {}),
+              ...(isSubmitting || availableBalance === undefined || !amount || !!amountError ? styles.submitBtnDisabled : {}),
             }}
           >
             {isSubmitting ? (
@@ -283,7 +296,7 @@ const styles: Record<string, CSSProperties> = {
     fontFamily: "var(--font-mono)",
     background: "var(--color-bg)",
     color: "var(--color-text-primary)",
-    outline: "none",
+    outlineOffset: 2,
     transition: "border-color 0.2s",
   },
   inputError: {

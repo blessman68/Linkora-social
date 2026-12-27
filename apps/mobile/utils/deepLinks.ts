@@ -104,3 +104,18 @@ export function parseDeepLink(value: string): DeepLinkRoute | null {
 export function isValidDeepLink(value: string): boolean {
   return parseDeepLink(value) !== null;
 }
+
+// Expo delivers native URLs before the navigator mounts. Keep the validated
+// destination in the initial route until the index screen can replace it.
+export function nativeLinkPath(path: string, initial: boolean): string {
+  const url = path.startsWith("/") ? LINKORA_PREFIX + path.slice(1) : path;
+  const route = parseDeepLink(url);
+  if (route?.type === "post") {
+    return initial ? "/?launchPost=" + route.path.slice("/post/".length) : route.path;
+  }
+  if (route) return route.path;
+  if (/^(?:linkora:\/\/\/?|https:\/\/(?:www\.)?linkora\.social\/)post(?:[/?#]|$)/i.test(url)) {
+    return "/feed";
+  }
+  return path;
+}

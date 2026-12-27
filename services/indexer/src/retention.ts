@@ -41,6 +41,9 @@ import { logger } from "./logger";
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export interface RetentionConfig {
+  /** Completed UTC months to retain on timestamptz parents. Unset disables monthly deletion. */
+  retentionMonths?: number;
+
   /**
    * Number of ledgers to keep.
    * Default: 4 000 000 (≈ 231 days at ~1 ledger/5 s mainnet cadence).
@@ -235,6 +238,8 @@ export async function dropOldPartitions(
   const dropped: string[] = [];
 
   for (const p of partitions) {
+    // Pre-created partitions can move the retention head beyond the live cursor.
+    if (p.loLedger <= currentLedger && currentLedger < p.hiLedger) continue;
     // Only consider partitions whose entire range is safely below the cutoff.
     // We require hi + partitionSize < cutoff (one bucket of headroom) so that
     // the partition immediately adjacent to the retention boundary is never
@@ -282,6 +287,51 @@ export async function dropOldPartitions(
   return dropped;
 }
 
+// Anchor each boundary to day one. Carrying a day such as January 31 into
+// February would normalize into March and leave an entire month uncovered.
+function monthStart(now: Date, offset: number): Date {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1));
+}
+
+async function maintainMonthlyPartitions(pool: Pool, cfg: RetentionConfig, now: Date) {
+  const active = monthStart(now, 0);
+  for (const offset of [0, 1]) {
+    const start = monthStart(now, offset).toISOString();
+    const end = monthStart(now, offset + 1).toISOString();
+    const name = "raw_events_p" + start.slice(0, 7).replace("-", "_");
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS public.${name} PARTITION OF public.raw_events
+      FOR VALUES FROM ('${start}') TO ('${end}')
+    `);
+  }
+
+  // Never infer a destructive calendar policy from a ledger count.
+  const months = cfg.retentionMonths;
+  if (months === undefined || !Number.isSafeInteger(months) || months < 0) return;
+  const cutoff = monthStart(now, -months);
+  // Use PostgreSQL's actual exclusive upper bound, even for misnamed children.
+  // DEFAULT, MAXVALUE and unrecognized bound formats produce NULL and are kept.
+  const { rows } = await pool.query<{ relname: string; upper_bound: Date | null }>(`
+    SELECT c.relname,
+           substring(pg_get_expr(c.relpartbound, c.oid) FROM $$TO [(]'([^']+)'[)]$$)::timestamptz AS upper_bound
+      FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+     WHERE i.inhparent = 'public.raw_events'::regclass
+       AND c.relnamespace = 'public'::regnamespace
+       AND c.relname ~ '^raw_events_p[0-9]{4}_[0-9]{2}$'
+  `);
+  for (const { relname, upper_bound: end } of rows) {
+    if (!end || !(end <= cutoff && end <= active)) continue;
+    if (!/^raw_events_p\d{4}_\d{2}$/.test(relname)) continue;
+    const table = `public.${relname}`;
+    const check = await pool.query<{ processed: boolean }>(
+      `SELECT NOT EXISTS (SELECT 1 FROM ${table} WHERE processed_at IS NULL) AS processed`
+    );
+    if (!check.rows[0]?.processed) continue;
+    await pool.query(`ALTER TABLE public.raw_events DETACH PARTITION ${table}`);
+    if (!cfg.archiveOnly) await pool.query(`DROP TABLE ${table}`);
+  }
+}
+
 // ── Scheduler ─────────────────────────────────────────────────────────────────
 
 export class RawEventsRetentionManager {
@@ -302,17 +352,23 @@ export class RawEventsRetentionManager {
    */
   async runOnce(currentLedger: bigint): Promise<void> {
     // Skip if raw_events is not yet partitioned (e.g. migration 012 not run).
-    const isPartitioned = await this.pool
-      .query<{ is_partitioned: boolean }>(
-        `SELECT relkind = 'p' AS is_partitioned
-           FROM pg_class
-          WHERE relname = 'raw_events'
-            AND relnamespace = 'public'::regnamespace`
-      )
-      .then((r) => r.rows[0]?.is_partitioned ?? false);
+    const { rows } = await this.pool.query<{ is_partitioned: boolean; monthly: boolean }>(
+      `SELECT c.relkind = 'p' AS is_partitioned,
+              p.partstrat = 'r' AND p.partnatts = 1
+                AND a.atttypid = 'timestamptz'::regtype AS monthly
+         FROM pg_class c
+         LEFT JOIN pg_partitioned_table p ON p.partrelid = c.oid
+         LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = p.partattrs[0]
+        WHERE c.relname = 'raw_events' AND c.relnamespace = 'public'::regnamespace`
+    );
 
-    if (!isPartitioned) {
+    if (!rows[0]?.is_partitioned) {
       logger.debug("raw_events retention: table is not partitioned yet — skipping");
+      return;
+    }
+
+    if (rows[0].monthly) {
+      await maintainMonthlyPartitions(this.pool, this.cfg, new Date());
       return;
     }
 
@@ -357,7 +413,7 @@ export class RawEventsRetentionManager {
 
     this.task = cron.schedule(this.cfg.cronSchedule, () => {
       void this.runWithCurrentCursor();
-    });
+    }, { timezone: "UTC" });
 
     logger.info(
       {

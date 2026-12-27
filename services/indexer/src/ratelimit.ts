@@ -44,6 +44,11 @@ export class TokenBucket {
     this.lastRefill = this.now();
   }
 
+  isFull(): boolean {
+    this.refill();
+    return this.tokens === this.capacity;
+  }
+
   /** Refill the bucket based on elapsed wall-clock time. */
   private refill(): void {
     const ts = this.now();
@@ -85,6 +90,43 @@ export class TokenBucket {
     while (true) {
       if (this.tryRemove()) return;
       await this.sleep(this.msUntilNextToken());
+    }
+  }
+}
+
+/** Lazily allocate one budget per client. A full bucket can safely be recreated. */
+export class ClientBuckets<Key> {
+  private readonly entries = new Map<Key, TokenBucket>();
+
+  constructor(private readonly create: () => TokenBucket) {}
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  tryRemove(key: Key): boolean {
+    let bucket = this.entries.get(key);
+    if (!bucket) {
+      bucket = this.create();
+      this.entries.set(key, bucket);
+    }
+    return bucket.tryRemove();
+  }
+
+  delete(key: Key): void {
+    this.entries.delete(key);
+  }
+
+  sweep(): void {
+    // Rotate partially spent budgets to the back so they cannot starve idle keys.
+    const limit = Math.min(32, this.entries.size);
+    const iterator = this.entries.entries();
+    for (let i = 0; i < limit; i++) {
+      const entry = iterator.next();
+      if (entry.done) break;
+      const [key, bucket] = entry.value;
+      this.entries.delete(key);
+      if (!bucket.isFull()) this.entries.set(key, bucket);
     }
   }
 }

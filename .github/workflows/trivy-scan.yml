@@ -5,41 +5,74 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
+    inputs:
+      simulate_scan_failure:
+        description: "Fail one fixture scan on purpose to prove reports are retained"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  security-events: write  # required to upload SARIF results
 
 jobs:
   trivy-scan:
     name: Trivy — ${{ matrix.service }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write  # required to upload SARIF results
 
     strategy:
+      # A CRITICAL finding (or a build failure) in one image must not cancel
+      # the other legs: each leg publishes its own report independently, and
+      # reports from legs that already completed are retained.
       fail-fast: false
       matrix:
         include:
+          # `image` mirrors the image reference built by release-docker.yml so
+          # reports are keyed by the container image, not by an opaque job name.
           - service: indexer
+            image: linkora/indexer
             context: services/indexer
           - service: dm-relay
+            image: linkora/dm-relay
             context: services/dm-relay
           - service: analytics-oracle
+            image: linkora/analytics-oracle
             context: services/analytics-oracle
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # ── Report key: image reference + git revision ────────────────────────
+      # Every scan output below is named from this key, so two images scanned
+      # in the same run can never share an output name, and a report is always
+      # traceable to the exact image and commit it was produced from.
+      - name: Derive report key (image + revision)
+        id: key
+        env:
+          IMAGE: ${{ matrix.image }}
+          REVISION: ${{ github.sha }}
+        run: |
+          IMAGE_KEY="$(printf '%s' "$IMAGE" | tr '/' '-')"
+          {
+            echo "image_key=${IMAGE_KEY}"
+            echo "sarif=trivy-scan-${IMAGE_KEY}-${REVISION}-high.sarif"
+            echo "json=trivy-scan-${IMAGE_KEY}-${REVISION}-report.json"
+            echo "artifact=trivy-report-${IMAGE_KEY}-${REVISION}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build Docker image — ${{ matrix.service }}
         run: |
           docker build \
-            --tag linkora/${{ matrix.service }}:ci-${{ github.sha }} \
+            --tag ${{ matrix.image }}:ci-${{ github.sha }} \
             ${{ matrix.context }}
 
       # ── Scan: fail CI on CRITICAL vulnerabilities ──────────────────────────
       - name: Trivy scan — CRITICAL (fail on detection)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: linkora/${{ matrix.service }}:ci-${{ github.sha }}
+          image-ref: ${{ matrix.image }}:ci-${{ github.sha }}
           format: table
           exit-code: "1"
           ignore-unfixed: true
@@ -47,41 +80,166 @@ jobs:
           severity: CRITICAL
 
       # ── Scan: warn on HIGH vulnerabilities (no failure) ───────────────────
+      # `if: always()` keeps report generation going for this image even when
+      # the CRITICAL gate above failed, so the finding is still published.
       - name: Trivy scan — HIGH (warning only, upload SARIF)
         if: always()   # run even when the CRITICAL step failed
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: linkora/${{ matrix.service }}:ci-${{ github.sha }}
+          image-ref: ${{ matrix.image }}:ci-${{ github.sha }}
           format: sarif
-          output: trivy-${{ matrix.service }}-high.sarif
+          output: ${{ steps.key.outputs.sarif }}
           ignore-unfixed: true
           vuln-type: os,library
           severity: HIGH
 
       # ── Upload SARIF to GitHub Security tab ───────────────────────────────
+      # The SARIF category stays stable per image (no revision) so code
+      # scanning replaces prior results instead of forking a new tool category
+      # per commit; the revision is recorded inside the SARIF run metadata and
+      # in the artifact names below.
       - name: Upload SARIF results
         if: always()
         uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: trivy-${{ matrix.service }}-high.sarif
-          category: trivy-${{ matrix.service }}
+          sarif_file: ${{ steps.key.outputs.sarif }}
+          category: trivy-${{ matrix.service }}-high
 
       # ── Upload full JSON report as CI artifact ─────────────────────────────
       - name: Trivy scan — full JSON report (artifact)
         if: always()
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: linkora/${{ matrix.service }}:ci-${{ github.sha }}
+          image-ref: ${{ matrix.image }}:ci-${{ github.sha }}
           format: json
-          output: trivy-${{ matrix.service }}-report.json
+          output: ${{ steps.key.outputs.json }}
           ignore-unfixed: false
           vuln-type: os,library
           severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
 
+      # ── Upload per-image, per-revision report artifact ─────────────────────
+      # Artifact name embeds image key and revision; one leg failing does not
+      # remove artifacts already uploaded by the other legs.
       - name: Upload Trivy report artifact
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: trivy-report-${{ matrix.service }}-${{ github.sha }}
-          path: trivy-${{ matrix.service }}-report.json
+          name: ${{ steps.key.outputs.artifact }}
+          path: ${{ steps.key.outputs.json }}
           retention-days: 30
+          if-no-files-found: warn   # never mask another leg's completed report
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Fixture verification: scans two fixture images in the same run and asserts
+  # both reports survive — including when one image's scan is made to fail.
+  # Runs only on explicit workflow_dispatch so PR/push runs are unaffected.
+  # ───────────────────────────────────────────────────────────────────────────
+  fixture-scan:
+    name: Fixture scan — ${{ matrix.fixture }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture:
+          - scan-fixture-a
+          - scan-fixture-b
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Derive report key (image + revision)
+        id: key
+        env:
+          IMAGE: linkora/${{ matrix.fixture }}
+          REVISION: ${{ github.sha }}
+        run: |
+          IMAGE_KEY="$(printf '%s' "$IMAGE" | tr '/' '-')"
+          {
+            echo "image_key=${IMAGE_KEY}"
+            echo "json=trivy-scan-${IMAGE_KEY}-${REVISION}-report.json"
+            echo "artifact=trivy-report-${IMAGE_KEY}-${REVISION}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build fixture image — ${{ matrix.fixture }}
+        run: |
+          docker build \
+            --tag linkora/${{ matrix.fixture }}:ci-${{ github.sha }} \
+            tests/fixtures/scan-fixtures/${{ matrix.fixture }}
+
+      - name: Trivy scan — full JSON report (fixture)
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: linkora/${{ matrix.fixture }}:ci-${{ github.sha }}
+          format: json
+          output: ${{ steps.key.outputs.json }}
+          ignore-unfixed: false
+          vuln-type: os,library
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+
+      - name: Upload fixture report artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.key.outputs.artifact }}
+          path: ${{ steps.key.outputs.json }}
+          retention-days: 7
+          if-no-files-found: warn
+
+      # Deterministic failing case: this leg reports failure after its report
+      # has been uploaded, proving a failed image scan cannot destroy the
+      # reports the other image produced in the same run.
+      - name: Simulate scan failure (failing case)
+        if: >-
+          always() &&
+          matrix.fixture == 'scan-fixture-b' &&
+          inputs.simulate_scan_failure
+        run: |
+          echo "::warning::Simulated scan failure for scan-fixture-b; its report was already published."
+          exit 1
+
+  fixture-verify:
+    name: Verify fixture reports are distinguishable
+    if: always() && github.event_name == 'workflow_dispatch'
+    needs: fixture-scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download all fixture reports
+        uses: actions/download-artifact@v7
+        with:
+          pattern: trivy-report-linkora-scan-fixture-*
+          path: fixture-reports
+
+      # Sanitized output for both the passing and failing case: artifact names,
+      # the image each report describes, and vulnerability counts only.
+      - name: Assert both reports exist and stay distinguishable
+        run: |
+          set -euo pipefail
+          bash scripts/verify_trivy_report_separation.sh \
+            --reports-dir fixture-reports \
+            --revision "${GITHUB_SHA}" \
+            --sanitize-only
+
+      - name: Write sanitized verification summary
+        if: always()
+        run: |
+          {
+            echo "## Trivy fixture verification (sanitized)"
+            echo ""
+            echo "| Report artifact | Image | Revisions |"
+            echo "| --- | --- | --- |"
+            while IFS= read -r report; do
+              name="$(basename "$(dirname "$report")")"
+              image="$(python3 -c "import json,sys; print(json.load(open('$report')).get('ArtifactName','?'))")"
+              echo "| ${name} | ${image} | ${GITHUB_SHA} |"
+            done < <(find fixture-reports -name '*-report.json')
+          } >> "$GITHUB_STEP_SUMMARY"
