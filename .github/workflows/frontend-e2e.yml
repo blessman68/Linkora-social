@@ -2,6 +2,14 @@ name: Frontend E2E Tests
 
 on:
   workflow_dispatch:
+    inputs:
+      run-flaky-fixture:
+        description: >-
+          Run the deliberate flaky-detection fixtures. The expected result is a
+          red job (persistent-failure fixture) whose summary still lists the
+          flaky fixture that passed only on retry.
+        type: boolean
+        default: false
   pull_request:
     paths:
       - "apps/web/**"
@@ -55,10 +63,14 @@ jobs:
         working-directory: apps/web
         env:
           CI: true
+          # Opt-in flaky-detection fixtures (clean pass, pass-on-retry flaky,
+          # persistent failure). They only run on dispatched verification runs;
+          # pull-request runs keep the regular spec set.
+          E2E_FLAKY_FIXTURES: ${{ inputs.run-flaky-fixture == true && '1' || '0' }}
         run: pnpm test:e2e
 
       - name: Upload Playwright report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: playwright-report-${{ github.run_id }}
@@ -71,9 +83,21 @@ jobs:
       # artifacts for green runs while still giving engineers everything
       # needed to diagnose a remote failure.
       - name: Upload traces and screenshots
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: failure() && steps.e2e.outcome == 'failure'
         with:
           name: e2e-failure-artifacts-${{ github.run_id }}
           path: apps/web/test-results/
           retention-days: 7
+
+      # Extracts retry outcomes from the Playwright JSON runner report (written
+      # by apps/web/playwright.config.ts next to the HTML report) and lists
+      # every test that passed only because a retry succeeded, with its test
+      # name, project, spec file, and per-attempt outcomes.
+      #
+      # The script always exits 0 and this step runs with `if: always()`, so it
+      # never masks the runner exit status of the E2E step: green stays green,
+      # and failures (including the persistent-failure fixture) stay red.
+      - name: Summarize flaky E2E tests
+        if: always()
+        run: node scripts/e2e-flaky-summary.js apps/web/playwright-report/test-results.json

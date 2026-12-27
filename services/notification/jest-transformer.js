@@ -7,7 +7,7 @@ try {
   // Fallback to pnpm hoist path
   const esbuildPath = path.resolve(
     __dirname,
-    "../../node_modules/.pnpm/esbuild@0.28.1/node_modules/esbuild"
+    "../../node_modules/.pnpm/esbuild@0.28.2/node_modules/esbuild"
   );
   esbuild = require(esbuildPath);
 }

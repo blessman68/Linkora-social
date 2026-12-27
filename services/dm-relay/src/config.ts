@@ -14,6 +14,7 @@
  */
 
 import { resolveRateLimitEnv } from "@linkora/types/src/rate-limit-env";
+import { getMaxMessageBytes } from "./validation";
 
 export function requireEnv(name: string): string {
   const value = process.env[name];
@@ -56,9 +57,9 @@ export function loadConfig() {
     nodeEnv: process.env.NODE_ENV || "development",
     databaseUrl: requireEnv("DATABASE_URL"),
     corsOrigin: process.env.CORS_ORIGIN?.split(",") || ["http://localhost:3000"],
-    messageTtlDays: interval("MESSAGE_TTL_DAYS", 7, MAX_RETENTION_DAYS),
-    maxTimestampSkew: interval("MAX_TIMESTAMP_SKEW", 300, 2_147_483_647),
-    maxMessageBytes: optionalInt("MAX_MESSAGE_BYTES", 64 * 1024),
+    messageTtlDays: optionalInt("MESSAGE_TTL_DAYS", 7),
+    maxTimestampSkew: optionalInt("MAX_TIMESTAMP_SKEW", 300),
+    maxMessageBytes: getMaxMessageBytes(),
     stellarNetwork: process.env.STELLAR_NETWORK || "Testnet",
     idempotencyTtlHours: interval("IDEMPOTENCY_TTL_HOURS", 24, MAX_RETENTION_DAYS * 24),
     shutdownDrainTimeoutMs: interval("SHUTDOWN_DRAIN_TIMEOUT_MS", 30_000, MAX_DRAIN_MS),

@@ -16,6 +16,7 @@ interface SearchResultsProps {
   profiles?: Profile[];
   loading?: boolean;
   error?: string | null;
+  onRetry?: (query: string) => void;
 }
 
 /**
@@ -32,6 +33,7 @@ export function SearchResults({
   profiles = [],
   loading = false,
   error = null,
+  onRetry,
 }: SearchResultsProps) {
   const hasQuery = query.trim().length > 0;
   const hasPostResults = posts.length > 0;
@@ -47,7 +49,16 @@ export function SearchResults({
         className="rounded-xl border border-[var(--color-error)]/50 bg-[var(--color-error-light)]/20 px-5 py-4 text-sm text-[var(--color-error)]"
         role="alert"
       >
-        {error}
+        <p>Couldn’t search {tab}. Please try again.</p>
+        {onRetry && (
+          <button
+            type="button"
+            className="mt-3 rounded-lg border border-current px-4 py-2 font-semibold"
+            onClick={() => onRetry(query)}
+          >
+            Retry search
+          </button>
+        )}
       </div>
     );
   }
@@ -96,8 +107,11 @@ export function SearchResults({
 function EmptyState({ query, kind }: { query: string; kind: "posts" | "profiles" }) {
   return (
     <div className="rounded-xl border border-[var(--border)] bg-[var(--muted)] px-6 py-12 text-center">
-      <p className="text-sm text-[var(--text-muted)]">
+      <p className="font-medium [overflow-wrap:anywhere]">
         No {kind} found for &ldquo;{query}&rdquo;.
+      </p>
+      <p className="mt-2 text-sm text-[var(--text-muted)]">
+        Check the spelling or try fewer words.
       </p>
     </div>
   );

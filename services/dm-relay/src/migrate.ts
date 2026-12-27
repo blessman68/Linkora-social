@@ -9,13 +9,11 @@
  *   tsx src/migrate.ts rollback  # undo the last applied migration
  */
 
-import { Pool } from "pg";
+import { Pool, PoolClient } from "pg";
 import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
 import { logger } from "./logger";
-
-dotenv.config();
 
 const MIGRATIONS_DIR = path.resolve(__dirname, "../migrations");
 
@@ -36,8 +34,8 @@ function loadMigrations(): Migration[] {
   }));
 }
 
-async function ensureSchemaMigrationsTable(pool: Pool): Promise<void> {
-  await pool.query(`
+async function ensureSchemaMigrationsTable(client: PoolClient): Promise<void> {
+  await client.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       filename   VARCHAR(255) PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -45,41 +43,32 @@ async function ensureSchemaMigrationsTable(pool: Pool): Promise<void> {
   `);
 }
 
-async function getAppliedMigrations(pool: Pool): Promise<Set<string>> {
-  const result = await pool.query("SELECT filename FROM schema_migrations ORDER BY filename");
+async function getAppliedMigrations(client: PoolClient): Promise<Set<string>> {
+  const result = await client.query("SELECT filename FROM schema_migrations ORDER BY filename");
   return new Set(result.rows.map((r) => r.filename));
 }
 
-async function applyPending(pool: Pool): Promise<number> {
+async function applyPending(client: PoolClient): Promise<number> {
   const migrations = loadMigrations();
-  const applied = await getAppliedMigrations(pool);
+  const applied = await getAppliedMigrations(client);
   let count = 0;
 
   for (const migration of migrations) {
     if (applied.has(migration.filename)) continue;
 
     logger.info({ migration: migration.filename }, "Applying migration");
-    await pool.query("BEGIN");
-    try {
-      await pool.query(migration.sql);
-      await pool.query("INSERT INTO schema_migrations (filename) VALUES ($1)", [
-        migration.filename,
-      ]);
-      await pool.query("COMMIT");
-      logger.info({ migration: migration.filename }, "Migration applied successfully");
-      count++;
-    } catch (error) {
-      await pool.query("ROLLBACK");
-      logger.error({ migration: migration.filename, err: error }, "Migration failed");
-      throw error;
-    }
+    await client.query(migration.sql);
+    await client.query("INSERT INTO schema_migrations (filename) VALUES ($1)", [
+      migration.filename,
+    ]);
+    count++;
   }
 
   return count;
 }
 
-async function rollbackLast(pool: Pool): Promise<void> {
-  const result = await pool.query(
+async function rollbackLast(client: PoolClient): Promise<void> {
+  const result = await client.query(
     "SELECT filename FROM schema_migrations ORDER BY filename DESC LIMIT 1"
   );
 
@@ -94,27 +83,40 @@ async function rollbackLast(pool: Pool): Promise<void> {
 
   if (!migration) {
     logger.error({ migration: filename }, "Migration file not found on disk — cannot rollback");
-    process.exit(1);
+    throw new Error(`Missing migration file: ${filename}`);
   }
 
   logger.warn({ migration: filename }, "Rolling back migration (manual verification recommended)");
 
-  await pool.query("BEGIN");
+  await client.query("DELETE FROM schema_migrations WHERE filename = $1", [filename]);
+}
+
+export async function runMigrations(pool: Pool, rollback = false): Promise<number> {
+  const client = await pool.connect();
   try {
-    await pool.query("DELETE FROM schema_migrations WHERE filename = $1", [filename]);
-    await pool.query("COMMIT");
-    logger.info(
-      { migration: filename },
-      "Migration record removed — manual table rollback may be needed"
-    );
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    // Serialize even the initial catalog creation. The next statement sees
+    // the previous owner's commit, and transaction end releases the lock.
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('linkora.dm-relay.migrations'))");
+    await ensureSchemaMigrationsTable(client);
+    let count = 0;
+    if (rollback) {
+      await rollbackLast(client);
+    } else {
+      count = await applyPending(client);
+    }
+    await client.query("COMMIT");
+    return count;
   } catch (error) {
-    await pool.query("ROLLBACK");
-    logger.error({ migration: filename, err: error }, "Rollback failed");
+    await client.query("ROLLBACK");
     throw error;
+  } finally {
+    client.release();
   }
 }
 
 async function main() {
+  dotenv.config();
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
     logger.error("DATABASE_URL is not set");
@@ -124,25 +126,17 @@ async function main() {
   const pool = new Pool({ connectionString: databaseUrl });
 
   try {
-    await ensureSchemaMigrationsTable(pool);
-
-    const command = process.argv[2];
-    if (command === "rollback") {
-      await rollbackLast(pool);
-    } else {
-      const count = await applyPending(pool);
-      if (count === 0) {
-        logger.info("All migrations already applied");
-      } else {
-        logger.info({ count }, "Migrations applied");
-      }
-    }
+    const rollback = process.argv[2] === "rollback";
+    const count = await runMigrations(pool, rollback);
+    if (!rollback) logger.info({ count }, "Migrations applied");
   } finally {
     await pool.end();
   }
 }
 
-main().catch((err) => {
-  console.error("Migration failed:", err);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error("Migration failed:", err);
+    process.exitCode = 1;
+  });
+}

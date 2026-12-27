@@ -18,6 +18,7 @@ import { createGovernanceRouter } from "./routes/governance";
 import { createTipsRouter } from "./routes/tips";
 import { createUsersRouter } from "./routes/users";
 import { createFeedRouter } from "./routes/feed";
+import { QueryCache, RedisQueryCache } from "../cache";
 import { createReputationRouter } from "./routes/reputation";
 import { createSearchRouter } from "./routes/search";
 import { MediaUploadConfig } from "../config";
@@ -88,7 +89,8 @@ export function createApp(
   healthMonitor?: HealthMonitor,
   shutdownState?: { active: boolean },
   mediaUpload?: MediaUploadConfig,
-  webhookDispatcher?: WebhookDispatcher
+  webhookDispatcher?: WebhookDispatcher,
+  queryCache: QueryCache = new RedisQueryCache()
 ): express.Application {
   const app = express();
   app.use(helmet());
@@ -113,7 +115,18 @@ export function createApp(
     healthMonitor ?? (pg ? new HealthMonitor(pg, process.env.STELLAR_RPC_URL ?? "") : undefined);
 
   app.get("/metrics", (_req: Request, res: Response): void => {
-    res.type("text/plain").send(metricsText());
+    const state = getBackfillState();
+    const gauges = {
+      active: Number(state.active),
+      start_ledger: state.fromLedger ?? 0,
+      committed_ledger: state.lastCommittedLedger ?? 0,
+      processed_ledgers: state.processedLedgers,
+      remaining_ledgers: state.remainingLedgers,
+    };
+    const progress = Object.entries(gauges).map(([key, value]) =>
+      `# TYPE startup_backfill_${key} gauge\nstartup_backfill_${key} ${value}\n`
+    );
+    res.type("text/plain").send(metricsText() + progress.join(""));
   });
 
   app.get("/health", async (_req: Request, res: Response): Promise<void> => {
@@ -129,18 +142,16 @@ export function createApp(
     // A per-instance rate limiter is a degradation, not an outage: the pod can
     // still serve traffic, so it keeps returning 200 and stays in the load
     // balancer while flagging that limits are not shared across replicas.
-    const status = readiness.ready ? (readiness.degraded ? "degraded" : "ok") : "degraded";
+    const status = readiness.ready && !backfill.active ? (readiness.degraded ? "degraded" : "ok") : "degraded";
 
-    res.status(readiness.ready ? 200 : 503).json({
+    res.status(readiness.ready && !backfill.active ? 200 : 503).json({
       status,
       uptime,
       version,
       commit,
       checks: readiness.checks,
       rateLimiter,
-      backfill: backfill.active
-        ? { active: true, fromLedger: backfill.fromLedger, toLedger: backfill.toLedger }
-        : { active: false },
+      backfill,
     });
   });
 
@@ -154,6 +165,10 @@ export function createApp(
   app.get("/health/ready", async (_req: Request, res: Response): Promise<void> => {
     if (!monitor) {
       res.status(503).json({ status: "not_ready", reason: "health monitor unavailable" });
+      return;
+    }
+    if (getBackfillState().active) {
+      res.status(503).json({ status: "not_ready", reason: "starting" });
       return;
     }
     const readiness = await monitor.checkReadiness();

@@ -21,6 +21,7 @@ import {
   markDmMessageFailed,
   mergeDmDeltas,
   reconcilePosts,
+  selectCacheNetwork,
   setDmLastRead,
   setDmSyncCursor,
 } from "../db";
@@ -233,4 +234,17 @@ describe("getCachedPostsByIds", () => {
     expect(result.has("missing-id")).toBe(false);
     expect(result.get("batch-lookup-1")).toMatchObject({ id: "batch-lookup-1" });
   });
+});
+
+it("isolates identical post IDs across networks and restores the previous cache", async () => {
+  await reconcilePosts([{ ...makePost("same"), content: "test" }]);
+  await selectCacheNetwork("MAINNET");
+  try {
+    expect((await getCachedPostsByIds(["same"])).size).toBe(0);
+    await reconcilePosts([{ ...makePost("same"), content: "live" }]);
+    expect((await getCachedPostsByIds(["same"])).get("same")?.content).toBe("live");
+  } finally {
+    await selectCacheNetwork("TESTNET");
+  }
+  expect((await getCachedPostsByIds(["same"])).get("same")?.content).toBe("test");
 });

@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import type { NotificationPayload } from '../types';
+import type { NotificationPayload } from '../dispatcher';
 
 export interface InAppChannelOptions {
   pool: Pool;
@@ -26,7 +26,7 @@ export class InAppChannel {
     this.broadcast = options.broadcast;
   }
 
-  async send(payload: NotificationPayload): Promise<InAppNotification> {
+  async send(payload: NotificationPayload & { address: string; type: string }): Promise<InAppNotification> {
     const result = await this.pool.query<{
       id: string;
       address: string;
@@ -50,6 +50,7 @@ export class InAppChannel {
     );
 
     const row = result.rows[0];
+    if (!row) throw new Error('Notification insert returned no row');
     const notification: InAppNotification = {
       id: row.id,
       address: row.address,

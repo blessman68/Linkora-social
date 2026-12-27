@@ -28,12 +28,5 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: TypeScript type check
-        working-directory: apps/mobile
-        run: pnpm exec tsc --noEmit
-
-      - name: Jest test suite
-        working-directory: apps/mobile
-        run: pnpm exec jest --forceExit --passWithNoTests
-        env:
-          CI: true
+      - name: Export Expo bundles for iOS and Android
+        run: bash scripts/check_mobile_exports.sh

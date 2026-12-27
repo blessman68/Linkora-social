@@ -75,7 +75,13 @@ const DECODE_HEIGHT = 32;
  *   className="rounded-xl"
  * />
  */
-export function BlurhashImage({
+export function BlurhashImage(props: BlurhashImageProps) {
+  // Replace the canvas and image together before the next paint.
+  const key = JSON.stringify([props.src, props.srcSet, props.blurhash]);
+  return <ImageFrame key={key} {...props} />;
+}
+
+function ImageFrame({
   src,
   alt,
   blurhash: blurhashString,
@@ -86,8 +92,10 @@ export function BlurhashImage({
   className,
   style,
   onLoad,
+  onError,
   ...rest
 }: BlurhashImageProps) {
+  const imageRef = useRef<HTMLImageElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [imageLoaded, setImageLoaded] = useState(false);
 
@@ -110,7 +118,7 @@ export function BlurhashImage({
   }, [blurhashString]);
 
   // ── Shared aspect-ratio container style ──────────────────────────────
-  const aspectRatio = width / height;
+
 
   const wrapperComputedStyle: CSSProperties = {
     position: "relative",
@@ -147,7 +155,15 @@ export function BlurhashImage({
   };
 
   const handleLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
-    setImageLoaded(true);
+    const image = e.currentTarget;
+    const reveal = () => {
+      if (imageRef.current === image) setImageLoaded(true);
+    };
+    if (image.decode) {
+      void image.decode().then(reveal, () => {});
+    } else {
+      reveal();
+    }
     onLoad?.(e);
   };
 
@@ -164,7 +180,7 @@ export function BlurhashImage({
           ref={canvasRef}
           width={DECODE_WIDTH}
           height={DECODE_HEIGHT}
-          style={placeholderStyle}
+          style={{ ...placeholderStyle, background: "var(--color-surface-2, #e5e7eb)" }}
           aria-hidden="true"
         />
       ) : (
@@ -181,6 +197,7 @@ export function BlurhashImage({
       {/* Real image */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
+        ref={imageRef}
         src={src}
         alt={alt}
         width={width}
@@ -188,6 +205,10 @@ export function BlurhashImage({
         style={imgStyle}
         className={className}
         onLoad={handleLoad}
+        onError={(event) => {
+          setImageLoaded(false);
+          onError?.(event);
+        }}
         decoding="async"
         {...rest}
       />

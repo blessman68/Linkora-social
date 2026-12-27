@@ -1,5 +1,6 @@
 import {
   addOutboxDmMessage,
+  cacheContext,
   confirmPendingPost,
   DmMessage,
   getCachedPostsByIds,
@@ -29,7 +30,8 @@ export async function fetchAndCachePosts(
   cursor: number,
   isCurrent: () => boolean = () => true
 ): Promise<Post[]> {
-  const indexerUrl = process.env.EXPO_PUBLIC_INDEXER_URL || "http://localhost:3001";
+  const context = cacheContext();
+  const indexerUrl = indexerFor(context.network);
 
   // 1. Fetch posts from the indexer
   const query = cursor === 0 ? `limit=${limit}` : `limit=${limit}&cursor=${cursor}`;
@@ -39,11 +41,14 @@ export async function fetchAndCachePosts(
   }
 
   const data = await res.json();
-  const indexerPosts = data.posts || [];
+  if (!Array.isArray(data?.posts)) throw new Error("Invalid posts response");
+  if (!isCurrent()) return [];
+  const indexerPosts = data.posts;
   const finalPosts: Post[] = [];
 
   // 2. Fetch content/profile details for each post, using local cache as much as possible.
   // A single batched lookup replaces one `getCachedPostById` call per post.
+  if (cacheContext() !== context) return [];
   const cachedById = await getCachedPostsByIds(indexerPosts.map((ip) => String(ip.id)));
 
   for (const ip of indexerPosts) {
@@ -71,7 +76,7 @@ export async function fetchAndCachePosts(
   }
 
   // 3. Reconcile with SQLite cache
-  if (isCurrent()) {
+  if (cacheContext() === context && isCurrent()) {
     await reconcilePosts(finalPosts, { replace: cursor === 0 });
   }
 
@@ -93,7 +98,12 @@ export interface SyncPendingPostsOptions {
   indexerUrl?: string;
 }
 
-const DEFAULT_INDEXER_URL = process.env.EXPO_PUBLIC_INDEXER_URL || "http://localhost:3001";
+function indexerFor(network: "TESTNET" | "MAINNET"): string {
+  if (network === "TESTNET") return process.env.EXPO_PUBLIC_INDEXER_URL || "http://localhost:3001";
+  const url = process.env.EXPO_PUBLIC_MAINNET_INDEXER_URL;
+  if (!url) throw new Error("Mainnet indexer is not configured");
+  return url;
+}
 const MAX_RETRIES = 5;
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30000;
@@ -195,17 +205,19 @@ async function submitAndConfirmPost(
  * when the post is actually indexed.
  */
 export async function syncPendingPosts(options: SyncPendingPostsOptions): Promise<void> {
+  const context = cacheContext();
   const {
     walletKit,
     contractId,
     rpcUrl,
     networkPassphrase,
-    indexerUrl = DEFAULT_INDEXER_URL,
+    indexerUrl = indexerFor(context.network),
   } = options;
   const pending = await getPendingPosts();
   if (pending.length === 0) return;
 
   for (const post of pending) {
+    if (cacheContext() !== context) return;
     try {
       const realId = await submitAndConfirmPost(
         walletKit,
@@ -216,10 +228,12 @@ export async function syncPendingPosts(options: SyncPendingPostsOptions): Promis
         post.author,
         post.content
       );
+      if (cacheContext() !== context) return;
       await confirmPendingPost(String(post.id), realId);
     } catch (err) {
       console.error(`Failed to sync optimistic post ${post.id}:`, err);
       // Mark as failed so the UI can display a retry option
+      if (cacheContext() !== context) return;
       await markPendingPostFailed(String(post.id));
     }
   }
@@ -288,11 +302,12 @@ export async function reconcileDmThread(
   conversationId: string,
   otherAddress: string
 ): Promise<DmReconcileResult> {
+  const context = cacheContext();
   const cursor = await getDmSyncCursor(conversationId);
   const all = await client.getMessages(otherAddress);
   const deltas = all.filter((msg) => msg.timestamp > cursor);
 
-  if (deltas.length === 0) {
+  if (cacheContext() !== context || deltas.length === 0) {
     return { mergedCount: 0, latestSyncedTimestamp: null };
   }
 
@@ -308,7 +323,7 @@ export async function reconcileDmThread(
     }))
   );
 
-  if (result.newestTimestamp !== null) {
+  if (cacheContext() === context && result.newestTimestamp !== null) {
     await setDmSyncCursor(conversationId, result.newestTimestamp);
   }
 
@@ -329,6 +344,7 @@ export async function sendDmMessageWithOutbox(
   recipient: string,
   content: string
 ): Promise<DmMessage> {
+  const context = cacheContext();
   const outboxMessage = await addOutboxDmMessage(
     conversationId,
     sender,
@@ -342,7 +358,7 @@ export async function sendDmMessageWithOutbox(
     return outboxMessage;
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
-    await markDmMessageFailed(outboxMessage.id, errorMessage);
+    if (cacheContext() === context) await markDmMessageFailed(outboxMessage.id, errorMessage);
     return { ...outboxMessage, syncStatus: "failed", errorMessage };
   }
 }

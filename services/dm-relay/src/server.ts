@@ -56,6 +56,12 @@ async function createApp() {
   const app = express();
   app.set("trust proxy", 1); // trust first proxy
 
+  const inflightCounter = new InflightCounter();
+  app.use((req, res, next) => {
+    inflightCounter.trackRequest(req, res);
+    next();
+  });
+
   // Security middleware
   app.use(
     helmet({
@@ -149,11 +155,6 @@ async function createApp() {
     path: "/ws",
     maxPayload: config.maxMessageBytes,
   });
-
-  // Counter for DB writes that are currently executing on behalf of a
-  // WebSocket connection.  The shutdown handler drains this before closing
-  // the pool so no write is abandoned mid-flight.
-  const inflightCounter = new InflightCounter();
 
   const MAX_WS_CONNECTIONS_PER_ADDRESS = 5;
   const wsConnectionCounts = new Map<string, number>();

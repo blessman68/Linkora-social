@@ -1,3 +1,4 @@
+import { selectCacheNetwork } from "../utils/db";
 import React, {
   createContext,
   ReactNode,
@@ -121,6 +122,9 @@ export function NetworkProvider({ children }: { children: ReactNode }): JSX.Elem
           return;
         }
 
+        const selected = saved?.selectedNetwork;
+        await selectCacheNetwork(selected && NETWORK_PRESETS[selected] ? selected : "TESTNET");
+        if (cancelled) return;
         if (saved?.selectedNetwork && NETWORK_PRESETS[saved.selectedNetwork]) {
           setSettingsState({
             selectedNetwork: saved.selectedNetwork,
@@ -142,6 +146,7 @@ export function NetworkProvider({ children }: { children: ReactNode }): JSX.Elem
   }, []);
 
   const persist = useCallback(async (nextSettings: NetworkSettings) => {
+    await selectCacheNetwork(nextSettings.selectedNetwork);
     setSettingsState(nextSettings);
     await setNetworkSettings(nextSettings);
   }, []);
@@ -182,6 +187,7 @@ export function NetworkProvider({ children }: { children: ReactNode }): JSX.Elem
 
   const resetSettings = useCallback(async () => {
     await deleteNetworkSettings();
+    await selectCacheNetwork(DEFAULT_SETTINGS.selectedNetwork);
     setSettingsState(DEFAULT_SETTINGS);
   }, []);
 
@@ -205,7 +211,11 @@ export function NetworkProvider({ children }: { children: ReactNode }): JSX.Elem
     [network, ready, resetRpcUrl, resetSettings, setRpcUrl, setSelectedNetwork, settings, warning]
   );
 
-  return <NetworkContext.Provider value={value}>{children}</NetworkContext.Provider>;
+  return (
+    <NetworkContext.Provider value={value}>
+      {ready && <React.Fragment key={network.id}>{children}</React.Fragment>}
+    </NetworkContext.Provider>
+  );
 }
 
 export function useNetworkContext(): NetworkContextType {
