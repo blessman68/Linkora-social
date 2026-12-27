@@ -15,7 +15,7 @@ import { Database } from "./database";
 import { AuthService } from "./auth";
 import { CleanupService } from "./cleanup";
 import { createRouter, registerWsClient } from "./routes";
-import { loadConfig } from "./config";
+import { FORCE_EXIT_BUFFER_MS, loadConfig } from "./config";
 import {
   requestIdMiddleware,
   requestLoggerMiddleware,
@@ -50,17 +50,7 @@ let started = false;
 let startedAt: string | null = null;
 let shuttingDown = false;
 
-/**
- * How long (ms) to wait for in-flight WebSocket DB writes to finish before
- * forcing a pool close.  Defaults to 30 000 ms; override with the
- * SHUTDOWN_DRAIN_TIMEOUT_MS environment variable.
- */
-const SHUTDOWN_DRAIN_TIMEOUT_MS = (() => {
-  const raw = process.env.SHUTDOWN_DRAIN_TIMEOUT_MS;
-  if (!raw) return 30_000;
-  const parsed = parseInt(raw, 10);
-  return isNaN(parsed) ? 30_000 : parsed;
-})();
+const SHUTDOWN_DRAIN_TIMEOUT_MS = config.shutdownDrainTimeoutMs;
 
 async function createApp() {
   const app = express();
@@ -273,7 +263,7 @@ async function createApp() {
         "Shutdown timed out, forcing exit"
       );
       process.exit(1);
-    }, SHUTDOWN_DRAIN_TIMEOUT_MS + 5_000);
+    }, SHUTDOWN_DRAIN_TIMEOUT_MS + FORCE_EXIT_BUFFER_MS);
     // Do not let this timer keep the event loop alive if everything drains
     // cleanly before it fires.
     forceExitTimer.unref();
