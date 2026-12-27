@@ -94,12 +94,32 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # ── Derive the semver string from the tag (sdk/v1.2.3 → 1.2.3) ──
+      # ── Derive the semver string from the tag ─────────────────────────
+      # Supported prefix: sdk/v  (the trigger pattern is sdk/v*).
+      # Normalisation: lowercase the prefix, then strip a leading "v" from
+      # whatever remains so that sdk/v1.2.3 and sdk/V1.2.3 both yield 1.2.3.
       - name: Parse version from tag
         id: version
         run: |
-          TAG="${GITHUB_REF_NAME}"          # e.g. sdk/v0.2.0
-          VERSION="${TAG#sdk/v}"            # strip the sdk/v prefix
+          TAG="${GITHUB_REF_NAME}"          # e.g. sdk/v0.2.0 or sdk/v1.3.0-beta.1
+
+          # Lowercase for case-insensitive prefix handling (sdk/V* → sdk/v*)
+          TAG_LOWER="${TAG,,}"
+
+          # Strip the canonical prefix sdk/v
+          if [[ "${TAG_LOWER}" == sdk/v* ]]; then
+            VERSION="${TAG_LOWER#sdk/v}"
+          else
+            echo "::error::Tag '${TAG}' does not start with the required prefix 'sdk/v'."
+            exit 1
+          fi
+
+          # Guard: version must look like semver (digits, dots, hyphens, plus)
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+].+)?$ ]]; then
+            echo "::error::Extracted version '${VERSION}' from tag '${TAG}' is not a valid semver string."
+            exit 1
+          fi
+
           echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "TAG_NAME=${TAG}"    >> "$GITHUB_OUTPUT"
 
@@ -110,10 +130,27 @@ jobs:
           PKG_VERSION=$(node -p "require('./package.json').version")
           TAG_VERSION="${{ steps.version.outputs.VERSION }}"
           if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
-            echo "::error::package.json version ($PKG_VERSION) does not match tag ($TAG_VERSION)."
-            echo "::error::Bump the version in packages/sdk/package.json before tagging."
+            {
+              echo "## ❌ SDK version mismatch"
+              echo ""
+              echo "| Source | Version |"
+              echo "| --- | --- |"
+              echo "| Git tag \`${{ steps.version.outputs.TAG_NAME }}\` | \`${TAG_VERSION}\` |"
+              echo "| \`packages/sdk/package.json\` | \`${PKG_VERSION}\` |"
+              echo ""
+              echo "Bump \`version\` in \`packages/sdk/package.json\` to \`${TAG_VERSION}\` before pushing the release tag, or delete and recreate the tag to match the current manifest version \`${PKG_VERSION}\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Tag version (${TAG_VERSION}) does not match packages/sdk/package.json version (${PKG_VERSION}). See the job summary for details."
             exit 1
           fi
+          {
+            echo "## ✅ SDK version verified"
+            echo ""
+            echo "| Source | Version |"
+            echo "| --- | --- |"
+            echo "| Git tag \`${{ steps.version.outputs.TAG_NAME }}\` | \`${TAG_VERSION}\` |"
+            echo "| \`packages/sdk/package.json\` | \`${PKG_VERSION}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # ── Type-check the SDK ─────────────────────────────────────────────
       - name: Type-check SDK

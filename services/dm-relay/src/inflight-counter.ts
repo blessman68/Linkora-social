@@ -1,17 +1,22 @@
-/**
- * InflightCounter — tracks the number of in-flight WebSocket DB operations.
- *
- * Incremented before every DB write that originates from a WebSocket path and
- * decremented in the corresponding `finally` block, so the counter stays
- * accurate even when the write throws.
- *
- * The graceful-shutdown handler in server.ts waits for this counter to reach
- * zero (bounded by SHUTDOWN_DRAIN_TIMEOUT_MS) before closing the database
- * pool.
- */
+import type { IncomingMessage, ServerResponse } from "http";
+
+/** Tracks HTTP requests and WebSocket writes until shutdown can close the pool. */
 export class InflightCounter {
   private count = 0;
   private resolvers: Array<() => void> = [];
+
+  trackRequest(req: IncomingMessage, res: ServerResponse): void {
+    this.increment();
+    const settle = () => {
+      req.off("aborted", settle);
+      res.off("finish", settle);
+      res.off("close", settle);
+      this.decrement();
+    };
+    req.once("aborted", settle);
+    res.once("finish", settle);
+    res.once("close", settle);
+  }
 
   increment(): void {
     this.count++;

@@ -1,20 +1,13 @@
 import { renderHook, act } from "@testing-library/react";
 import { useNotifications } from "../useNotifications";
-import { useNotificationsContext } from "@/contexts/NotificationsContext";
-import { useWalletContext } from "@/components/WalletProvider";
+import { NotificationsProvider, useNotificationsContext } from "@/contexts/NotificationsContext";
 
-jest.mock("@/contexts/NotificationsContext", () => ({
-  useNotificationsContext: jest.fn(),
-}));
+let mockAddress: string | null = "GA";
 jest.mock("@/components/WalletProvider", () => ({
-  useWalletContext: jest.fn(),
+  useWalletContext: () => ({ address: mockAddress }),
 }));
 
-const mockUseNotificationsContext = useNotificationsContext as jest.MockedFunction<
-  typeof useNotificationsContext
->;
-const mockUseWalletContext = useWalletContext as jest.MockedFunction<typeof useWalletContext>;
-
+const originalSocket = globalThis.WebSocket;
 class FakeWebSocket {
   onopen: (() => void) | null = null;
   onmessage: ((ev: unknown) => void) | null = null;
@@ -24,92 +17,73 @@ class FakeWebSocket {
   close = jest.fn();
 }
 
-beforeEach(() => {
-  (globalThis as any).WebSocket = FakeWebSocket;
-  window.localStorage.clear();
-  mockUseWalletContext.mockReturnValue({
-    address: "GBTEST0000000000000000000000000000000000000000000000000000",
-    connected: true,
-  });
-  mockUseNotificationsContext.mockReturnValue({
-    unreadCount: 2,
-    incrementUnread: jest.fn(),
-    decrementUnread: jest.fn(),
-    resetUnread: jest.fn(),
-    inboxUnreadCount: 0,
-    actionNotifications: [],
-    addNotification: jest.fn().mockReturnValue("mock-id"),
-    updateNotification: jest.fn(),
-    getNotification: jest.fn().mockReturnValue(undefined),
-    notifications: [],
-    hasMore: false,
-    markAllRead: jest.fn(),
-    loadMore: jest.fn(),
-  });
-});
-
-afterEach(() => {
-  jest.clearAllMocks();
-});
-
-const ADDR = "GBTEST0000000000000000000000000000000000000000000000000000";
-const ITEM = {
+const key = "linkora:notifications:items:GA";
+const item = {
   id: "n1",
   type: "follow",
-  actor: "GBACTOR111AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  actor: "GB",
   timestamp: new Date().toISOString(),
   read: false,
 };
 
-function seedUnread() {
-  window.localStorage.setItem(`linkora:notifications:items:${ADDR}`, JSON.stringify([ITEM]));
-  window.localStorage.setItem("linkora:notifications:unread", "2");
+beforeEach(() => {
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+  mockAddress = "GA";
+  localStorage.clear();
+  localStorage.setItem(key, JSON.stringify([item]));
+});
+
+afterEach(() => {
+  globalThis.WebSocket = originalSocket;
+  localStorage.clear();
+});
+
+function renderInbox() {
+  return renderHook(
+    () => ({
+      ...useNotifications(),
+      badge: useNotificationsContext().unreadCount,
+    }),
+    { wrapper: NotificationsProvider }
+  );
 }
 
-describe("useNotifications markRead (#1306)", () => {
-  it("does not clear unread state just by mounting", () => {
-    seedUnread();
-    const { result } = renderHook(() => useNotifications());
-
-    expect(result.current.notifications).toHaveLength(1);
-    expect(result.current.notifications[0].read).toBe(false);
-    expect(mockUseNotificationsContext().resetUnread).not.toHaveBeenCalled();
+it("preserves unread items on mount and applies a single read only once", () => {
+  const { result } = renderInbox();
+  expect(result.current.badge).toBe(1);
+  expect(result.current.notifications[0].read).toBe(false);
+  act(() => {
+    result.current.markRead("n1");
+    result.current.markRead("n1");
   });
+  expect(result.current.notifications[0].read).toBe(true);
+  expect(result.current.badge).toBe(0);
+  expect(JSON.parse(localStorage.getItem(key)!)[0].read).toBe(true);
+});
 
-  it("marks a single notification read and decrements the unread counter", () => {
-    seedUnread();
-    const decrementUnread = jest.fn();
-    mockUseNotificationsContext.mockReturnValue({
-      ...mockUseNotificationsContext(),
-      decrementUnread,
-    });
-
-    const { result } = renderHook(() => useNotifications());
-    act(() => {
-      result.current.markRead("n1");
-    });
-
-    expect(result.current.notifications[0].read).toBe(true);
-    expect(decrementUnread).toHaveBeenCalledTimes(1);
-    expect(mockUseNotificationsContext().resetUnread).not.toHaveBeenCalled();
+it("updates the other tab and reconciles missed changes on reconnect", () => {
+  const first = renderInbox();
+  const second = renderInbox();
+  act(() => first.result.current.markRead("n1"));
+  act(() => {
+    window.dispatchEvent(new StorageEvent("storage", { key }));
   });
-
-  it("does not decrement again for an already-read notification", () => {
-    seedUnread();
-    const decrementUnread = jest.fn();
-    mockUseNotificationsContext.mockReturnValue({
-      ...mockUseNotificationsContext(),
-      decrementUnread,
-    });
-
-    const { result } = renderHook(() => useNotifications());
-    act(() => {
-      result.current.markRead("n1");
-    });
-    act(() => {
-      result.current.markRead("n1");
-    });
-
-    expect(decrementUnread).toHaveBeenCalledTimes(1);
+  expect(second.result.current.badge).toBe(0);
+  expect(second.result.current.notifications[0].read).toBe(true);
+  localStorage.setItem(key, JSON.stringify([{ ...item, id: "n2" }]));
+  act(() => {
+    window.dispatchEvent(new Event("online"));
   });
+  expect(second.result.current.badge).toBe(1);
+});
+
+it("ignores the previous wallet's unread state after switching", () => {
+  const { rerender, result } = renderInbox();
+  mockAddress = "GC";
+  rerender();
+  act(() => {
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+  });
+  expect(result.current.notifications).toEqual([]);
+  expect(result.current.badge).toBe(0);
 });

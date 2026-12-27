@@ -33,6 +33,9 @@ jobs:
       - name: Record migration start time
         run: echo "MIGRATION_START_SECONDS=$(date +%s)" >> "$GITHUB_ENV"
 
+      - name: Check migration identifiers
+        run: python scripts/check_migration_ids.py
+
       - name: Run migration test suite
         id: run_migrations
         env:

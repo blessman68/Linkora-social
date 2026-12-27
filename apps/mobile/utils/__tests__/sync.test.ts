@@ -22,6 +22,7 @@ import {
 } from "../sync";
 
 jest.mock("../db", () => ({
+  cacheContext: jest.fn().mockReturnValue({ network: "TESTNET" }),
   addOutboxDmMessage: jest.fn(),
   confirmPendingPost: jest.fn(),
   getCachedPostsByIds: jest.fn(),

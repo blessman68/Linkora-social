@@ -2,7 +2,9 @@
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
-import { LinkoraClient } from "linkora-sdk";
+import { signTransaction } from "@stellar/freighter-api";
+import { useWalletContext } from "./WalletProvider";
+import { LinkoraClient, NETWORK_PASSPHRASES } from "linkora-sdk";
 import { OptimisticStore } from "@/lib/optimisticStore";
 import { AnimatedList } from "@/components/AnimatedList";
 
@@ -16,6 +18,7 @@ interface FollowListProps {
   type: "followers" | "following";
 }
 
+const networkPassphrase = process.env.NEXT_PUBLIC_NETWORK_PASSPHRASE || NETWORK_PASSPHRASES.testnet;
 const PAGE_SIZE = 50;
 
 function getBlockieSvg(address: string) {
@@ -34,6 +37,10 @@ function formatAddress(addr: string) {
 }
 
 export function FollowList({ address, type }: FollowListProps) {
+  return <FollowListPage key={`${address}:${type}`} address={address} type={type} />;
+}
+
+function FollowListPage({ address, type }: FollowListProps) {
   const [users, setUsers] = useState<FollowUser[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -42,15 +49,24 @@ export function FollowList({ address, type }: FollowListProps) {
   const [total, setTotal] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
   const [blockedList, setBlockedList] = useState<string[]>([]);
-  const [currentUser, setCurrentUser] = useState<string | null>(null);
+  const { address: currentUser, network } = useWalletContext();
+  const scope = JSON.stringify([network, currentUser]);
+  const activeScope = useRef(scope);
+  useEffect(() => {
+    activeScope.current = scope;
+    return () => {
+      activeScope.current = "";
+    };
+  }, [scope]);
 
   const [, setTick] = useState(0);
 
-  const loadingRef = useRef(false);
+  const request = useRef<AbortController | null>(null);
   const client = useRef<LinkoraClient | null>(null);
 
   useEffect(() => {
     client.current = new LinkoraClient({
+      networkPassphrase,
       contractId:
         process.env.NEXT_PUBLIC_CONTRACT_ID ||
         "CBQHLSNMBF4HS3UX2PV72T75V2SXE7M2EZZTQ6YC5DSXIGGY4NPSAFAF",
@@ -58,11 +74,6 @@ export function FollowList({ address, type }: FollowListProps) {
     });
 
     if (typeof window !== "undefined") {
-      const storedUser =
-        localStorage.getItem("linkora_wallet_address") ||
-        localStorage.getItem("linkora_wallet_public_key");
-      setCurrentUser(storedUser);
-
       const storedBlocked = localStorage.getItem("linkora_blocked_accounts");
       if (storedBlocked) {
         try {
@@ -79,20 +90,23 @@ export function FollowList({ address, type }: FollowListProps) {
 
   const load = useCallback(
     async (pageNumber: number) => {
-      if (loadingRef.current) return;
-      loadingRef.current = true;
+      if (request.current) return;
+      const controller = new AbortController();
+      request.current = controller;
       setLoading(true);
       setError(null);
       const offset = pageNumber * PAGE_SIZE;
 
       try {
         const res = await fetch(
-          `/api/follows/${address}/${type}?limit=${PAGE_SIZE}&offset=${offset}`
+          `/api/follows/${address}/${type}?limit=${PAGE_SIZE}&offset=${offset}`,
+          { signal: controller.signal }
         );
         if (!res.ok) {
           throw new Error("Failed to load list");
         }
         const data = await res.json();
+        if (controller.signal.aborted) return;
         const listField = type === "followers" ? data.followers : data.following;
         const nextUsers = Array.isArray(listField) ? listField : [];
 
@@ -100,19 +114,26 @@ export function FollowList({ address, type }: FollowListProps) {
         setPage(pageNumber);
         setTotal(Number(data.total ?? offset + nextUsers.length));
         setHasMore(data.has_more ?? nextUsers.length >= PAGE_SIZE);
-      } catch (err) {
+      } catch {
+        if (controller.signal.aborted) return;
         setError("Failed to load users. Please try again later.");
         setHasMore(false);
       } finally {
-        setLoading(false);
-        loadingRef.current = false;
+        if (request.current === controller) {
+          request.current = null;
+          setLoading(false);
+        }
       }
     },
     [address, type]
   );
 
   useEffect(() => {
-    load(0);
+    void load(0);
+    return () => {
+      request.current?.abort();
+      request.current = null;
+    };
   }, [load]);
 
   const goToPreviousPage = useCallback(() => {
@@ -134,26 +155,32 @@ export function FollowList({ address, type }: FollowListProps) {
     }
 
     const targetAddress = targetUser.address;
-    const isFollowing = OptimisticStore.isFollowing(targetAddress);
-
-    OptimisticStore.setFollowing(targetAddress, !isFollowing);
-    OptimisticStore.setPending(targetAddress, { isPending: true });
+    const key = `${scope}:${targetAddress}`;
+    if (OptimisticStore.isPending(key)) return;
+    const isFollowing = OptimisticStore.isFollowing(key);
+    OptimisticStore.setPending(key, true);
+    OptimisticStore.setFollowing(key, !isFollowing);
 
     try {
-      const isMockAddress = targetAddress.includes("XXXX") || currentUser.includes("XXXX");
-      if (client.current && !isMockAddress) {
-        if (isFollowing) {
-          client.current.unfollow(currentUser, targetAddress);
-        } else {
-          client.current.follow(currentUser, targetAddress);
-        }
+      if (targetAddress.includes("XXXX") || currentUser.includes("XXXX")) return;
+      if (!client.current) throw new Error("Wallet client unavailable");
+      const signer = {
+        signTransaction: (xdr: string) => {
+          if (activeScope.current !== scope) throw new Error("Wallet changed");
+          return signTransaction(xdr, { address: currentUser, networkPassphrase });
+        },
+      };
+      if (isFollowing) {
+        await client.current.submitUnfollow(currentUser, targetAddress, signer);
+      } else {
+        await client.current.submitFollow(currentUser, targetAddress, signer);
       }
-      await new Promise((r) => setTimeout(r, 600));
     } catch (err) {
-      OptimisticStore.setFollowing(targetAddress, isFollowing);
-      alert(err instanceof Error ? err.message : "Action failed");
+      OptimisticStore.setFollowing(key, isFollowing);
+      if (activeScope.current === scope)
+        alert(err instanceof Error ? err.message : "Action failed");
     } finally {
-      OptimisticStore.setPending(targetAddress, { isPending: false });
+      OptimisticStore.setPending(key, false);
     }
   };
 
@@ -213,8 +240,9 @@ export function FollowList({ address, type }: FollowListProps) {
         getKey={(user) => user.address}
         className="flex flex-col gap-3"
         renderItem={(user, state) => {
-          const isFollowing = OptimisticStore.isFollowing(user.address);
-          const isPending = OptimisticStore.isPending(user.address);
+          const key = `${scope}:${user.address}`;
+          const isFollowing = OptimisticStore.isFollowing(key);
+          const isPending = OptimisticStore.isPending(key);
           const isMe = currentUser?.toLowerCase() === user.address.toLowerCase();
 
           return (
@@ -230,7 +258,7 @@ export function FollowList({ address, type }: FollowListProps) {
                     : ""
               }`}
               onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
+                if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                   window.location.href = `/profile/${user.address}`;
                 }
               }}
@@ -258,16 +286,20 @@ export function FollowList({ address, type }: FollowListProps) {
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleToggleFollow(user);
+                      if (!isPending) handleToggleFollow(user);
                     }}
-                    disabled={isPending}
-                    className={`flex h-[36px] w-full flex-shrink-0 items-center justify-center rounded-lg px-4 py-1.5 text-sm font-semibold transition-all sm:w-auto ${
+                    aria-disabled={isPending}
+                    className={`flex h-[36px] flex-shrink-0 items-center justify-center rounded-lg px-4 py-1.5 text-sm font-semibold transition-all ${
                       isFollowing
                         ? "border border-gray-200 bg-gray-100 text-gray-700 hover:bg-gray-250"
                         : "bg-indigo-600 text-white hover:bg-indigo-700"
                     } ${isPending ? "cursor-not-allowed opacity-55" : "cursor-pointer"}`}
                     aria-label={
-                      isFollowing ? `Unfollow ${user.username}` : `Follow ${user.username}`
+                      isPending
+                        ? `Updating @${user.username}`
+                        : isFollowing
+                          ? `Following @${user.username}, activate to unfollow`
+                          : `Follow @${user.username}`
                     }
                   >
                     {isPending ? "Updating..." : isFollowing ? "Following" : "Follow"}

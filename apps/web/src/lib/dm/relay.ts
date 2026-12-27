@@ -90,7 +90,7 @@ export async function sendRelayMessage(
   recipientAddress: string,
   ciphertext: Uint8Array,
   messageIndex: number
-): Promise<void> {
+): Promise<RelayMessage> {
   const timestamp = Math.floor(Date.now() / 1000);
   const signature = await buildAuthSignature(senderAddress, timestamp);
 
@@ -111,6 +111,17 @@ export async function sendRelayMessage(
     const detail = await res.text().catch(() => res.statusText);
     throw new Error(`Relay send failed (${res.status}): ${detail}`);
   }
+
+  const ack = await res.json();
+  return {
+    id: ack.message_id,
+    sender: senderAddress,
+    recipient: recipientAddress,
+    ciphertext_b64: bytesToBase64(ciphertext),
+    message_index: messageIndex,
+    timestamp: ack.timestamp ?? timestamp,
+    created_at: ack.created_at ?? new Date(timestamp * 1000).toISOString(),
+  };
 }
 
 /**
@@ -126,7 +137,7 @@ export async function fetchRelayMessages(
   const conversationId = createConversationId(myAddress, theirAddress);
   const params = new URLSearchParams({ limit: String(limit) });
 
-  const res = await fetch(`${RELAY_URL}/api/messages/${conversationId}?${params}`);
+  const res = await fetch(`${RELAY_URL}/api/messages/conversation/${conversationId}?${params}`);
 
   if (!res.ok) {
     const detail = await res.text().catch(() => res.statusText);

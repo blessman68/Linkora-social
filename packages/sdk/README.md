@@ -669,7 +669,7 @@ if (profile) {
 ### `setProfile(user, username, creatorToken)`
 
 Create or update a user's profile on-chain. The caller must own a creator
-token (deployed via the token factory) before calling this.
+token (deployed via the [token factory](../contracts/contracts/token-factory/README.md)) before calling this.
 
 > **Note:** `setProfile` returns a throwaway-XDR operation string that is not
 > directly submittable. Pass it to `TransactionQueue` or use `prepareCreatePostTx`-style

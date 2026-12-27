@@ -21,7 +21,7 @@ Event Bus (Stellar/Soroban Events)
 
 ## Features
 - Multi-channel delivery: push, email, and in-app notifications.
-- Preference-aware: respects individual user delivery channel settings.
+- Preference-aware: uses [account channel settings](PREFERENCES.md) for dispatch.
 - Independent fault tolerance: failures in one channel do not block other channels.
 - Automatic retries with exponential backoff for transient delivery failures.
 - Structured JSON logging per delivery attempt.

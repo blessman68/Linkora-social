@@ -1,6 +1,6 @@
 import { Pool } from "pg";
 import cron from "node-cron";
-import { scoreRefreshDeferredTotal } from "./metrics";
+import { scoreRefreshDeferredTotal, scoreRefreshSkippedTotal } from "./metrics";
 
 /**
  * Score refresh service
@@ -23,6 +23,7 @@ import { scoreRefreshDeferredTotal } from "./metrics";
  */
 export class ScoreRefreshService {
   private pool: Pool;
+  private refreshing = false;
   private cronJob: cron.ScheduledTask | null = null;
   private refreshIntervalMinutes: number;
   private statementTimeoutMs: number;
@@ -64,6 +65,19 @@ export class ScoreRefreshService {
    * backoff + jitter; non-transient failures are thrown after logging.
    */
   async refreshScores(): Promise<void> {
+    if (this.refreshing) {
+      scoreRefreshSkippedTotal.inc();
+      return;
+    }
+    this.refreshing = true;
+    try {
+      await this.runRefresh();
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  private async runRefresh(): Promise<void> {
     const client = await this.pool.connect();
     try {
       for (let attempt = 0; ; attempt++) {

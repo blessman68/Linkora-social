@@ -4,12 +4,11 @@ import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   Post,
-  PostCard,
-  PostCardSkeleton,
   getPostDate,
   getPostTipTotal,
 } from "@/components/PostCard";
-import { Profile, ProfileCard } from "@/components/ProfileCard";
+import { SearchResults } from "@/components/SearchResults";
+import type { Profile } from "@/components/ProfileCard";
 import SearchBar from "@/components/SearchBar";
 import { useSearch } from "@/hooks/useSearch";
 
@@ -119,8 +118,6 @@ export function SearchPageClient() {
   }, [from, posts, sort, to]);
 
   const hasQuery = query.trim().length > 0;
-  const hasPostResults = visiblePosts.length > 0;
-  const hasProfileResults = profiles.length > 0;
 
   return (
     <div className="mx-auto max-w-5xl bg-background px-4 py-10 text-foreground">
@@ -191,52 +188,19 @@ export function SearchPageClient() {
         )}
       </div>
 
-      {error && (
-        <div
-          className="mb-6 rounded-lg border border-[var(--color-error)] bg-[color-mix(in_srgb,var(--color-error)_12%,var(--background))] p-4 text-[var(--color-error)]"
-          role="alert"
-        >
-          {error}
-        </div>
-      )}
-
-      {!hasQuery && (
+      {hasQuery ? (
+        <SearchResults
+          tab={activeTab}
+          query={query}
+          posts={visiblePosts}
+          profiles={profiles}
+          loading={loading}
+          error={error}
+          onRetry={search}
+        />
+      ) : (
         <div className="rounded-lg border border-border bg-background p-8 text-center text-[var(--text-muted)]">
           Enter a search term to find posts and profiles.
-        </div>
-      )}
-
-      {hasQuery && activeTab === "posts" && (
-        <div className="space-y-4" aria-live="polite">
-          {loading && Array.from({ length: 5 }, (_, index) => <PostCardSkeleton key={index} />)}
-          {!loading &&
-            !error &&
-            hasPostResults &&
-            visiblePosts.map((post) => <PostCard key={post.id} post={post} query={query} />)}
-          {!loading && !error && !hasPostResults && (
-            <div className="rounded-lg border border-border bg-background p-8 text-center text-[var(--text-muted)]">
-              No posts found for &quot;{query}&quot;.
-            </div>
-          )}
-        </div>
-      )}
-
-      {hasQuery && activeTab === "profiles" && (
-        <div className="space-y-4" aria-live="polite">
-          {loading && (
-            <div className="rounded-lg border border-border bg-background p-8 text-center text-[var(--text-muted)]">
-              Loading profiles...
-            </div>
-          )}
-          {!loading &&
-            !error &&
-            hasProfileResults &&
-            profiles.map((profile) => <ProfileCard key={profile.address} profile={profile} />)}
-          {!loading && !error && !hasProfileResults && (
-            <div className="rounded-lg border border-[var(--border)] bg-[var(--muted)] p-8 text-center text-[var(--text-muted)]">
-              No profiles found for &quot;{query}&quot;.
-            </div>
-          )}
         </div>
       )}
     </div>

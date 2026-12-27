@@ -40,8 +40,9 @@ describe("GovernancePage snapshots", () => {
     await waitFor(() => expect(container.querySelector(".shadow-sm")).not.toBeNull());
 
     const proposalCard = title.closest(".shadow-sm");
-    expect(proposalCard?.textContent?.replace(/\s+/g, " ").trim()).toMatchInlineSnapshot(
-      `"Proposal #1: Update FeeBps Proposer: GAAAAA…AAAA Active New Value 1000 Effective Quorum 10 For: 3 Against: 1"`
-    );
+    expect(proposalCard).toHaveTextContent("Participation: 4 votes");
+    expect(proposalCard).toHaveTextContent("Required quorum: 10 · 6 more votes needed");
+    expect(proposalCard).toHaveTextContent("For: 3");
+    expect(proposalCard).toHaveTextContent("Against: 1");
   });
 });

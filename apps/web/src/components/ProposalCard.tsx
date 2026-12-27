@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { VotePanel } from "./VotePanel";
+import { Participation } from "./governance/Participation";
 
 export interface Proposal {
   id: string | number;
@@ -11,6 +11,7 @@ export interface Proposal {
   status: "active" | "passed" | "rejected" | "pending" | "executed";
   votesFor: number;
   votesAgainst: number;
+  effectiveQuorum?: number;
   /** The connected user's on-chain vote, when available. */
   userVote?: "for" | "against" | null;
   /** The connected user's voting power for this proposal. */
@@ -163,9 +164,10 @@ export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCar
 
       {/* Vote bar */}
       <div className="mb-4">
-        <div className="mb-1 flex justify-between text-xs text-[var(--text-muted)]">
-          <span>For · {forPct}%</span>
-          <span>Against · {againstPct}%</span>
+        <Participation total={totalVotes} quorum={proposal.effectiveQuorum} />
+        <div className="mt-3 mb-1 flex flex-wrap justify-between gap-2 text-sm">
+          <span>For: {proposal.votesFor} ({forPct}%)</span>
+          <span>Against: {proposal.votesAgainst} ({againstPct}%)</span>
         </div>
         <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-tertiary)]">
           <div
@@ -178,7 +180,6 @@ export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCar
             aria-label={`${forPct}% votes for`}
           />
         </div>
-        <p className="mt-1 text-xs text-[var(--text-muted)]">{totalVotes} total votes</p>
         {proposal.votingPower !== undefined && (
           <p className="mt-1 text-xs text-[var(--text-muted)]">
             Your voting power: {proposal.votingPower}
@@ -204,7 +205,7 @@ export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCar
             }`}
             aria-pressed={false}
           >
-            ✓ Vote For
+            Vote For
           </button>
           <button
             type="button"
@@ -217,7 +218,7 @@ export function ProposalCard({ proposal, onVote, disabled = false }: ProposalCar
             }`}
             aria-pressed={false}
           >
-            ✗ Vote Against
+            Vote Against
           </button>
         </div>
       )}

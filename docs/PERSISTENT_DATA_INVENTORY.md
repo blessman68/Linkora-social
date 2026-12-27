@@ -351,10 +351,11 @@ plaintext content or private keys; those never leave the client.
 | `sender`, `recipient` | ✅ | Stellar addresses (also committed to ledger as DM key holders) |
 | `ciphertext_b64` | ❌ | Base64 X25519-box ciphertext; plaintext never stored |
 | `message_index` | ❌ | Sender-scoped sequence number for ordering |
-| `timestamp` | ❌ | Client-supplied Unix ms timestamp |
+| `timestamp` | ❌ | Client-supplied Unix seconds |
 
-**Lifecycle.** Written on message send. No automatic expiry; relay operators may purge
-old rows by `created_at`. Idempotency is enforced by `(sender, recipient, message_index)`.
+**Lifecycle.** The relay schedules daily deletion by database creation time. See the
+[client timeline](../services/dm-relay/README.md) for visibility between expiry and cleanup.
+The unique key is `(sender, recipient, message_index)`.
 
 ---
 

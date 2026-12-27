@@ -13,6 +13,7 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { createRouter } from "../routes";
 import { createHealthRouter } from "../routes/health";
 import { AuthService } from "../auth";
+import { getMaxMessageBytes } from "../validation";
 import { Database } from "../database";
 
 function fakeDatabase(overrides: Partial<Database> = {}): Database {
@@ -25,9 +26,10 @@ function fakeDatabase(overrides: Partial<Database> = {}): Database {
   } as unknown as Database;
 }
 
-async function startServer(): Promise<{ url: string; close: () => Promise<void> }> {
-  const authService = new AuthService(30);
-  const database = fakeDatabase();
+async function startServer(
+  database = fakeDatabase(),
+  authService = new AuthService(30)
+): Promise<{ url: string; close: () => Promise<void> }> {
 
   const app = express();
   app.use(express.json());
@@ -99,5 +101,59 @@ describe("route-scoped auth", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { status: string };
     expect(body.status).toBe("alive");
+  });
+});
+
+describe("POST /messages decoded ciphertext limit", () => {
+  const limit = getMaxMessageBytes();
+
+  it.each(["a", "🌍"])("checks UTF-8 bytes for %s before persistence", async (unit) => {
+    const width = Buffer.byteLength(unit, "utf8");
+    const exact = unit.repeat(Math.floor(limit / width)) + "a".repeat(limit % width);
+    const database = fakeDatabase({
+      claimIdempotencyKey: jest.fn().mockResolvedValue({ status: "claimed" }),
+      completeIdempotencyKey: jest.fn().mockResolvedValue(undefined),
+      insertMessage: jest.fn().mockResolvedValue("message-1"),
+    });
+    const auth = new AuthService(30);
+    jest.spyOn(auth, "verifyMessageAuth").mockReturnValue(true);
+    const { url, close } = await startServer(database, auth);
+    const send = (text: string) =>
+      fetch(`${url}/api/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": "00000000-0000-4000-8000-000000000001",
+        },
+        body: JSON.stringify({
+          sender: Keypair.fromRawEd25519Seed(Buffer.alloc(32, 1)).publicKey(),
+          recipient: Keypair.fromRawEd25519Seed(Buffer.alloc(32, 2)).publicKey(),
+          ciphertext_b64: Buffer.from(text, "utf8").toString("base64"),
+          message_index: 0,
+          timestamp: 1700000000,
+          signature: "00".repeat(64),
+        }),
+      });
+
+    try {
+      const oversized = await send(exact + "a");
+      expect(oversized.status).toBe(400);
+      expect(await oversized.json()).toMatchObject({
+        error: {
+          code: "VALIDATION_ERROR",
+          details: [{
+            path: ["ciphertext_b64"],
+            message: `Ciphertext size exceeds maximum allowed size of ${limit} bytes`,
+          }],
+        },
+      });
+      expect(database.claimIdempotencyKey).not.toHaveBeenCalled();
+      expect(database.insertMessage).not.toHaveBeenCalled();
+
+      expect((await send(exact)).status).toBe(201);
+      expect(database.insertMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      await close();
+    }
   });
 });

@@ -64,6 +64,8 @@ interface NotificationsContextValue {
   // Inbox notifications — the persistent, indexer-driven feed
   notifications: Notification[];
   hasMore: boolean;
+  markRead: (id: string) => void;
+  addInboxNotification: (item: Notification) => void;
   markAllRead: () => void;
   loadMore: () => void;
 }
@@ -80,6 +82,8 @@ const NotificationsContext = createContext<NotificationsContextValue>({
   getNotification: () => undefined,
   notifications: [],
   hasMore: false,
+  markRead: () => {},
+  addInboxNotification: () => {},
   markAllRead: () => {},
   loadMore: () => {},
 });
@@ -96,7 +100,8 @@ function loadStored(address: string): Notification[] {
   try {
     const raw = localStorage.getItem(`${LS_NOTIFICATIONS_KEY}:${address}`);
     if (!raw) return [];
-    return JSON.parse(raw) as Notification[];
+    const items = JSON.parse(raw);
+    return Array.isArray(items) ? items.filter((item) => typeof item?.id === "string") : [];
   } catch {
     return [];
   }
@@ -132,8 +137,10 @@ function sortByTimestampDesc(items: Notification[]): Notification[] {
 export function NotificationsProvider({ children }: { children: React.ReactNode }) {
   const { address } = useWalletContext();
 
-  // Global unread badge
-  const [unreadCount, setUnreadCount] = useState(0);
+  // The inbox count is derived from read flags. Persist only additional action badges.
+  const badgeKey = address ? `${LS_UNREAD_KEY}:${address}` : null;
+  const [actionCount, setActionCount] = useState(0);
+  const [owner, setOwner] = useState(address);
 
   // Action notifications keyed by id (from addNotification/updateNotification)
   const [actionNotifications, setActionNotifications] = useState<
@@ -150,43 +157,53 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
   // Confetti — fires once per session on the very first tip received
   const { fireConfetti } = useConfetti();
 
-  // Rehydrate the persisted unread badge
-  useEffect(() => {
-    const stored = localStorage.getItem(LS_UNREAD_KEY);
-    if (stored) setUnreadCount(parseInt(stored, 10) || 0);
-  }, []);
+  const reconcile = useCallback(() => {
+    setOwner(address);
+    setInboxNotifications(address ? loadStored(address) : []);
+    setActionCount(badgeKey ? Number(localStorage.getItem(badgeKey)) || 0 : 0);
+  }, [address, badgeKey]);
 
-  // Load stored inbox items when the wallet address changes
   useEffect(() => {
-    if (!address) {
-      setInboxNotifications([]);
-      addressRef.current = null;
-      return;
-    }
-    setInboxNotifications(loadStored(address));
     addressRef.current = address;
-  }, [address]);
+    setActionNotifications({});
+    setPage(1);
+    reconcile();
+    const sync = (event: StorageEvent) => {
+      if (
+        event.key === null ||
+        event.key === badgeKey ||
+        event.key === `${LS_NOTIFICATIONS_KEY}:${address}`
+      )
+        reconcile();
+    };
+    window.addEventListener("storage", sync);
+    window.addEventListener("online", reconcile);
+    window.addEventListener("pageshow", reconcile);
+    return () => {
+      addressRef.current = null;
+      window.removeEventListener("storage", sync);
+      window.removeEventListener("online", reconcile);
+      window.removeEventListener("pageshow", reconcile);
+    };
+  }, [address, badgeKey, reconcile]);
 
-  const incrementUnread = useCallback(() => {
-    setUnreadCount((prev) => {
-      const next = prev + 1;
-      localStorage.setItem(LS_UNREAD_KEY, String(next));
-      return next;
-    });
-  }, []);
-
-  const resetUnread = useCallback(() => {
-    setUnreadCount(0);
-    localStorage.removeItem(LS_UNREAD_KEY);
-  }, []);
-
-  const decrementUnread = useCallback(() => {
-    setUnreadCount((prev) => {
-      const next = Math.max(0, prev - 1);
-      localStorage.setItem(LS_UNREAD_KEY, String(next));
-      return next;
-    });
-  }, []);
+  const changeCount = useCallback(
+    (delta: number) => {
+      if (addressRef.current !== address) return;
+      if (!badgeKey) {
+        setActionCount((count) => (delta ? Math.max(0, count + delta) : 0));
+        return;
+      }
+      const count = Number(localStorage.getItem(badgeKey)) || 0;
+      const next = delta ? Math.max(0, count + delta) : 0;
+      localStorage.setItem(badgeKey, String(next));
+      setActionCount(next);
+    },
+    [address, badgeKey]
+  );
+  const incrementUnread = useCallback(() => changeCount(1), [changeCount]);
+  const decrementUnread = useCallback(() => changeCount(-1), [changeCount]);
+  const resetUnread = useCallback(() => changeCount(0), [changeCount]);
 
   const addNotification = useCallback(
     (notification: NewActionNotification) => {
@@ -221,129 +238,155 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
 
   // ---- Inbox notifications (persistent, indexer-driven) ----
 
+  // Serialize read-modify-write operations across tabs where Web Locks is available.
+  const updateInbox = useCallback(
+    (update: (items: Notification[]) => Notification[]) => {
+      if (!address) return;
+      const commit = () => {
+        if (addressRef.current !== address) return;
+        const stored = loadStored(address);
+        const next = update(stored);
+        if (next !== stored) persist(address, next);
+        setInboxNotifications(next);
+      };
+      if (navigator.locks)
+        void navigator.locks.request(`${LS_NOTIFICATIONS_KEY}:${address}`, commit);
+      else commit();
+    },
+    [address]
+  );
+
   const addInboxNotification = useCallback(
     (n: Notification) => {
-      if (!addressRef.current) return;
-      setInboxNotifications((prev) => {
-        if (prev.some((x) => x.id === n.id)) return prev;
-        const next = sortByTimestampDesc([n, ...prev]);
-        persist(addressRef.current!, next);
-        return next;
+      updateInbox((items) => {
+        if (items.some((item) => item.id === n.id)) return items;
+        if (n.type === "tip") void fireConfetti();
+        return sortByTimestampDesc([n, ...items]);
       });
-      incrementUnread();
-
-      // 🎉 Celebrate the first tip received in this session
-      if (n.type === "tip") {
-        fireConfetti();
-      }
     },
-    [incrementUnread, fireConfetti]
+    [updateInbox, fireConfetti]
   );
 
   useEffect(() => {
     if (!address) return;
+    let disposed = false;
+    let retry: number | undefined;
+    let ws: WebSocket;
+    const connect = () => {
+      ws = new WebSocket(INDEXER_WS_URL);
+      ws.onclose = () => {
+        if (!disposed) retry = window.setTimeout(connect, 3000);
+      };
+      ws.onopen = () => {
+        if (disposed) return;
+        reconcile();
+        ws.send(
+          JSON.stringify({
+            action: "subscribe",
+            types: ["follow", "like", "tip", "gov_proposal_created", "gov_proposal_executed"],
+          })
+        );
+      };
 
-    const ws = new WebSocket(INDEXER_WS_URL);
+      ws.onmessage = async (e) => {
+        try {
+          const { type, payload } = JSON.parse(e.data);
+          if (!payload || !payload.data) return;
 
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          action: "subscribe",
-          types: ["follow", "like", "tip", "gov_proposal_created", "gov_proposal_executed"],
-        })
-      );
-    };
+          const data = payload.data;
+          const timestamp = data.ledgerClosedAt ?? new Date().toISOString();
+          const eventId = String(data.pagingToken ?? `${type}-${JSON.stringify(data)}`);
 
-    ws.onmessage = async (e) => {
-      try {
-        const { type, payload } = JSON.parse(e.data);
-        if (!payload || !payload.data) return;
-
-        const data = payload.data;
-        const timestamp = data.ledgerClosedAt ?? new Date().toISOString();
-        const eventId = data.pagingToken ?? `${type}-${Date.now()}`;
-
-        if (type === "follow" && data.followee === address) {
-          addInboxNotification({
-            id: eventId,
-            type: "follow",
-            actor: data.follower,
-            timestamp,
-            read: false,
-          });
-        } else if (type === "like" && data.user !== address) {
-          const excerpt = await fetchPostExcerpt(data.post_id);
-          addInboxNotification({
-            id: eventId,
-            type: "like",
-            actor: data.user,
-            postId: data.post_id,
-            excerpt,
-            timestamp,
-            read: false,
-          });
-        } else if (type === "tip" && data.tipper !== address) {
-          const excerpt = await fetchPostExcerpt(data.post_id);
-          addInboxNotification({
-            id: eventId,
-            type: "tip",
-            actor: data.tipper,
-            postId: data.post_id,
-            amountXlm: stroopsToXlm(data.amount),
-            excerpt,
-            timestamp,
-            read: false,
-          });
-        } else if (type === "gov_proposal_created") {
-          addInboxNotification({
-            id: eventId,
-            type: "governance",
-            actor: data.proposer ?? "System",
-            proposalId: data.proposal_id,
-            parameter: data.parameter,
-            excerpt: "A new governance proposal was created",
-            timestamp,
-            read: false,
-          });
-        } else if (type === "gov_proposal_executed") {
-          addInboxNotification({
-            id: eventId,
-            type: "governance",
-            actor: "System",
-            proposalId: data.proposal_id,
-            parameter: data.parameter,
-            excerpt: "A governance proposal was executed",
-            timestamp,
-            read: false,
-          });
+          if (type === "follow" && data.followee === address) {
+            addInboxNotification({
+              id: eventId,
+              type: "follow",
+              actor: data.follower,
+              timestamp,
+              read: false,
+            });
+          } else if (type === "like" && data.user !== address) {
+            const excerpt = await fetchPostExcerpt(data.post_id);
+            addInboxNotification({
+              id: eventId,
+              type: "like",
+              actor: data.user,
+              postId: data.post_id,
+              excerpt,
+              timestamp,
+              read: false,
+            });
+          } else if (type === "tip" && data.tipper !== address) {
+            const excerpt = await fetchPostExcerpt(data.post_id);
+            addInboxNotification({
+              id: eventId,
+              type: "tip",
+              actor: data.tipper,
+              postId: data.post_id,
+              amountXlm: stroopsToXlm(data.amount),
+              excerpt,
+              timestamp,
+              read: false,
+            });
+          } else if (type === "gov_proposal_created") {
+            addInboxNotification({
+              id: eventId,
+              type: "governance",
+              actor: data.proposer ?? "System",
+              proposalId: data.proposal_id,
+              parameter: data.parameter,
+              excerpt: "A new governance proposal was created",
+              timestamp,
+              read: false,
+            });
+          } else if (type === "gov_proposal_executed") {
+            addInboxNotification({
+              id: eventId,
+              type: "governance",
+              actor: "System",
+              proposalId: data.proposal_id,
+              parameter: data.parameter,
+              excerpt: "A governance proposal was executed",
+              timestamp,
+              read: false,
+            });
+          }
+        } catch (err) {
+          console.error("Failed to process websocket message", err);
         }
-      } catch (err) {
-        console.error("Failed to process websocket message", err);
-      }
+      };
     };
-
+    connect();
     return () => {
+      disposed = true;
+      window.clearTimeout(retry);
       ws.close();
     };
-  }, [address, addInboxNotification]);
+  }, [address, addInboxNotification, reconcile]);
+
+  const markRead = useCallback(
+    (id: string) => {
+      updateInbox((items) =>
+        items.map((item) => (item.id === id ? { ...item, read: true } : item))
+      );
+    },
+    [updateInbox]
+  );
 
   const markAllRead = useCallback(() => {
-    if (!addressRef.current) return;
-    setInboxNotifications((prev) => {
-      const next = prev.map((n) => ({ ...n, read: true }));
-      persist(addressRef.current!, next);
-      return next;
-    });
+    updateInbox((items) => items.map((item) => ({ ...item, read: true })));
     resetUnread();
-  }, [resetUnread]);
+  }, [resetUnread, updateInbox]);
 
   const loadMore = useCallback(() => {
     setPage((p) => p + 1);
   }, []);
 
-  const visibleNotifications = inboxNotifications.slice(0, page * PAGE_SIZE);
-  const hasMore = inboxNotifications.length > page * PAGE_SIZE;
-  const inboxUnreadCount = inboxNotifications.filter((n) => !n.read).length;
+  const inbox = owner === address ? inboxNotifications : [];
+  const visibleNotifications = inbox.slice(0, page * PAGE_SIZE);
+  const hasMore = inbox.length > page * PAGE_SIZE;
+  const inboxUnreadCount = inbox.filter((n) => !n.read).length;
+  const unreadCount = owner === address ? inboxUnreadCount + actionCount : 0;
   const actionNotificationsList = useMemo(
     () => Object.values(actionNotifications),
     [actionNotifications]
@@ -362,6 +405,8 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       getNotification,
       notifications: visibleNotifications,
       hasMore,
+      markRead,
+      addInboxNotification,
       markAllRead,
       loadMore,
     }),
@@ -377,6 +422,8 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       getNotification,
       visibleNotifications,
       hasMore,
+      markRead,
+      addInboxNotification,
       markAllRead,
       loadMore,
     ]
