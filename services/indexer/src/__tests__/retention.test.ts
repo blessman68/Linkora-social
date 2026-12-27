@@ -200,23 +200,19 @@ describe("dropOldPartitions", () => {
     pool.onQuery(() => names.map((relname) => ({ relname })));
     // supportsDetachConcurrently
     pool.onQuery(() => [{ server_version_num: "160000" }]);
-    // isFullyProcessed — only for the 4 partitions past the cutoff (hi < 5M)
-    for (let i = 0; i < 4; i++) {
+    // Three expired buckets remain after excluding the active cursor bucket.
+    for (let i = 0; i < 3; i++) {
       pool.onQuery(() => [{ has_unprocessed: false }]);
-    }
-    // DETACH + DROP for each of the 4 dropped partitions
-    for (let i = 0; i < 4; i++) {
-      pool.onQuery(() => []);
-      pool.onQuery(() => []);
+      pool.onQuery(() => []); // DETACH
+      pool.onQuery(() => []); // DROP
     }
 
     // Cursor = 10_000 is far behind the 10M ledger head of the migrated data.
     const dropped = await dropOldPartitions(10_000n, BASE_CFG, pool as never);
 
     // retentionHead = max(10_000, 10_000_000) → cutoff = 6_000_000.
-    // Partitions with hi + partitionSize < 6_000_000 (hi < 5_000_000) drop.
+    expect(pool.queries.join(" ")).not.toContain("raw_events_p0_1000000");
     expect(dropped).toEqual([
-      "raw_events_p0_1000000",
       "raw_events_p1000000_2000000",
       "raw_events_p2000000_3000000",
       "raw_events_p3000000_4000000",
@@ -348,5 +344,51 @@ describe("RawEventsRetentionManager start / stop", () => {
     });
 
     expect(() => mgr.start()).toThrow("Invalid cron schedule");
+  });
+});
+
+describe("UTC monthly raw event partitions", () => {
+  afterEach(() => { jest.useRealTimers(); });
+
+  it.each([
+    ["2024-01-31T23:59:59Z", "2024-02-29T23:59:59Z", "2024-01", "2024-02", "2024-03", "2024-04"],
+    ["2024-12-31T23:59:59Z", "2025-01-01T00:00:00Z", "2024-12", "2025-01", "2025-02", "2025-03"],
+  ])("creates contiguous current and upcoming ranges from %s", async (before, after, a, b, c, d) => {
+    jest.useFakeTimers();
+    const pool = new FakePool();
+    const manager = new RawEventsRetentionManager(pool as never, BASE_CFG);
+    for (const instant of [before, after]) {
+      jest.setSystemTime(new Date(instant));
+      pool.onQuery(() => [{ is_partitioned: true, monthly: true }]);
+      await manager.runOnce(0n);
+    }
+    const ranges = pool.queries.filter((q) => q.includes("FOR VALUES")).map((q) =>
+      q.match(/\d{4}-\d{2}-01T00:00:00\.000Z/g)
+    );
+    const start = (month: string) => month + "-01T00:00:00.000Z";
+    expect(ranges).toEqual([
+      [start(a), start(b)],
+      [start(b), start(c)],
+      [start(b), start(c)],
+      [start(c), start(d)],
+    ]);
+  });
+
+  it("keeps the active month even when no completed months are retained", async () => {
+    jest.useFakeTimers({ now: new Date("2024-02-29T12:00:00Z") });
+    const pool = new FakePool();
+    pool.onQuery(() => [{ is_partitioned: true, monthly: true }]);
+    pool.onQuery(() => []);
+    pool.onQuery(() => []);
+    pool.onQuery(() => [
+      { relname: "raw_events_p2024_01", upper_bound: new Date("2024-02-01T00:00:00Z") },
+      { relname: "raw_events_p2024_02", upper_bound: new Date("2024-03-01T00:00:00Z") },
+    ]);
+    pool.onQuery(() => [{ processed: true }]);
+    await new RawEventsRetentionManager(pool as never, { retentionMonths: 0 }).runOnce(0n);
+    expect(pool.queries.filter((q) => /DETACH|DROP TABLE/.test(q))).toEqual([
+      "ALTER TABLE public.raw_events DETACH PARTITION public.raw_events_p2024_01",
+      "DROP TABLE public.raw_events_p2024_01",
+    ]);
   });
 });

@@ -144,18 +144,59 @@ jobs:
             fi
           fi
 
-      - name: Build and push multi-platform Docker image
-        id: build
+      - name: Log BuildKit cache scopes
+        if: steps.digest_check.outputs.status == 'absent'
+        env:
+          SERVICE: ${{ matrix.service.name }}
+        run: |
+          for arch in amd64 arm64; do
+            echo "GHA cache import/export: ${SERVICE}-linux-${arch} (mode=max)"
+          done
+
+      - name: Build and push linux/amd64 Docker image
+        id: build_amd64
         if: steps.digest_check.outputs.status == 'absent'
         uses: docker/build-push-action@v7
+        env:
+          BUILDKIT_PROGRESS: plain
         with:
           context: .
           file: ${{ matrix.service.dockerfile }}
-          platforms: ${{ matrix.service.platforms }}
+          platforms: linux/amd64
           outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.service.name }}-linux-amd64
+          cache-to: type=gha,scope=${{ matrix.service.name }}-linux-amd64,mode=max
+
+      - name: Build and push linux/arm64 Docker image
+        id: build_arm64
+        if: steps.digest_check.outputs.status == 'absent'
+        uses: docker/build-push-action@v7
+        env:
+          BUILDKIT_PROGRESS: plain
+        with:
+          context: .
+          file: ${{ matrix.service.dockerfile }}
+          platforms: linux/arm64
+          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }},push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service.name }}-linux-arm64
+          cache-to: type=gha,scope=${{ matrix.service.name }}-linux-arm64,mode=max
+
+      - name: Assemble multi-platform manifest for verification
+        id: build
+        if: steps.digest_check.outputs.status == 'absent'
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.service.image_name }}
+          AMD64: ${{ steps.build_amd64.outputs.digest }}
+          ARM64: ${{ steps.build_arm64.outputs.digest }}
+        run: |
+          docker buildx imagetools create \
+            --tag "${IMAGE,,}:candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --metadata-file manifest.json \
+            "${IMAGE,,}@${AMD64}" "${IMAGE,,}@${ARM64}"
+          digest=$(jq -er '."containerimage.descriptor".digest' manifest.json)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Verify registry manifest architecture coverage
         if: steps.digest_check.outputs.status == 'absent'

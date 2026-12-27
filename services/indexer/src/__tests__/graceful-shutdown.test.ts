@@ -43,6 +43,44 @@ describe("GracefulShutdown", () => {
     process.exit = originalExit;
   });
 
+  it("shares a pending drain and finishes cleanup after webhook failure", async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    let started!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const pgPool = mockPool();
+    (pgPool.end as jest.Mock).mockImplementation(async () => { order.push("postgres"); });
+    const close = jest.spyOn(httpServer, "close");
+    const wsHandle = mockWsHandle();
+    const abortController = mockAbortController();
+    const gs = new GracefulShutdown({
+      httpServer, pgPool, wsHandle, abortController,
+      onSignal: signal => order.push(signal),
+      scoreRefreshStop: () => order.push("scores"),
+      detachNotificationDispatcher: () => order.push("notifications"),
+      stopWebhookDispatcher: async () => {
+        order.push("webhooks");
+        started();
+        await pending;
+        throw new Error("fixture failure");
+      },
+      closeQueryCache: async () => { order.push("cache"); },
+    });
+    const first = gs.shutdown("SIGTERM");
+    await entered;
+    expect(gs.shutdown("SIGINT")).toBe(first);
+    expect(pgPool.end).not.toHaveBeenCalled();
+    release();
+    await first;
+    expect(order).toEqual(["SIGTERM", "scores", "notifications", "webhooks", "cache", "postgres"]);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(wsHandle.close).toHaveBeenCalledTimes(1);
+    expect(abortController.abort).toHaveBeenCalledTimes(1);
+    expect(process.exit).toHaveBeenCalledTimes(1);
+    expect(process.exit).toHaveBeenCalledWith(1);
+  });
+
   it("sets isShuttingDown and fires onSignal on shutdown", async () => {
     const pgPool = mockPool();
     const wsHandle = mockWsHandle();

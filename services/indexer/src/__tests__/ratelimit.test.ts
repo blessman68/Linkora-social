@@ -3,7 +3,7 @@
  * deterministic and instant.
  */
 
-import { TokenBucket, wsMaxMessageBytesFromEnv, DEFAULT_WS_MAX_MESSAGE_BYTES } from "../ratelimit";
+import { ClientBuckets, TokenBucket, wsMaxMessageBytesFromEnv, DEFAULT_WS_MAX_MESSAGE_BYTES } from "../ratelimit";
 
 /** Controllable clock + sleep where sleeping advances the clock. */
 function fakeTime() {
@@ -102,4 +102,27 @@ describe("wsMaxMessageBytesFromEnv", () => {
       DEFAULT_WS_MAX_MESSAGE_BYTES
     );
   });
+});
+
+it("sweeps idle clients in batches without resetting a partial budget", () => {
+  const clock = fakeTime();
+  const buckets = new ClientBuckets<number>(
+    () => new TokenBucket({ ratePerSec: 1, burst: 2, now: clock.now })
+  );
+  for (let key = 0; key <= 100; key++) buckets.tryRemove(key);
+  clock.advance(1000);
+  expect(buckets.tryRemove(0)).toBe(true);
+  expect(buckets.tryRemove(0)).toBe(true);
+  clock.advance(750);
+  buckets.sweep();
+  expect(buckets.size).toBe(70);
+  for (let i = 0; i < 3; i++) buckets.sweep();
+  expect(buckets.size).toBe(1);
+  expect(buckets.tryRemove(0)).toBe(false);
+  clock.advance(250);
+  expect(buckets.tryRemove(0)).toBe(true);
+  expect(buckets.tryRemove(0)).toBe(false);
+  clock.advance(2000);
+  buckets.sweep();
+  expect(buckets.size).toBe(0);
 });

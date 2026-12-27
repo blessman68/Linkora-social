@@ -98,6 +98,8 @@ Open the Linkora web app (`apps/web`), navigate to Mini Apps → Developer Mode,
 
 The manifest is a JSON file named `linkora-manifest.json` at the root of your mini-app. It is validated against the JSON Schema in [`docs/mini-apps/manifest.schema.json`](../mini-apps/manifest.schema.json) and the TypeScript validator in `packages/sdk/src/mini-apps/validateManifest.ts`.
 
+See [valid and invalid manifests](MANIFEST_EXAMPLES.md) for field paths and fixes.
+
 | Field         | Type       | Required | Constraints            | Description                                   |
 | ------------- | ---------- | -------- | ---------------------- | --------------------------------------------- |
 | `name`        | `string`   | ✅       | 1–50 characters        | Display name shown in the mini-app list       |

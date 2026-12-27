@@ -8,6 +8,21 @@ interface ProfileSectionProps {
   address: string;
 }
 
+const rpcUrl =
+  process.env.NEXT_PUBLIC_SOROBAN_RPC_URL ||
+  process.env.NEXT_PUBLIC_RPC_URL ||
+  "https://soroban-testnet.stellar.org";
+const networkPassphrase =
+  process.env.NEXT_PUBLIC_NETWORK_PASSPHRASE || "Test SDF Network ; September 2015";
+
+function profileClient() {
+  return new LinkoraClient({
+    contractId: process.env.NEXT_PUBLIC_CONTRACT_ID || "",
+    rpcUrl,
+    networkPassphrase,
+  });
+}
+
 export function ProfileSection({ address }: ProfileSectionProps) {
   const [initialValues, setInitialValues] = useState<Partial<ProfileFormValues>>({});
   const [loading, setLoading] = useState(true);
@@ -15,14 +30,11 @@ export function ProfileSection({ address }: ProfileSectionProps) {
   const [errorMessage, setErrorMessage] = useState("");
 
   useEffect(() => {
+    let active = true;
     async function loadProfile() {
       try {
-        const client = new LinkoraClient({
-          contractId: process.env.NEXT_PUBLIC_CONTRACT_ID || "",
-          rpcUrl: process.env.NEXT_PUBLIC_RPC_URL || "https://soroban-testnet.stellar.org",
-        });
-        const profile = await client.getProfile(address);
-        if (profile) {
+        const profile = await profileClient().getProfile(address);
+        if (active && profile) {
           setInitialValues({
             username: profile.username,
             creatorToken: profile.creator_token,
@@ -31,41 +43,34 @@ export function ProfileSection({ address }: ProfileSectionProps) {
       } catch (error) {
         console.error("Failed to load profile:", error);
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     }
-    loadProfile();
+    void loadProfile();
+    return () => {
+      active = false;
+    };
   }, [address]);
 
   async function handleSubmit(values: ProfileFormValues) {
     setErrorMessage("");
+    setSuccessMessage("");
     try {
       const { signTransaction } = await import("@stellar/freighter-api");
       const { rpc: rpcModule, Transaction } = await import("@stellar/stellar-sdk");
 
-      const client = new LinkoraClient({
-        contractId: process.env.NEXT_PUBLIC_CONTRACT_ID || "",
-        rpcUrl: process.env.NEXT_PUBLIC_RPC_URL || "https://soroban-testnet.stellar.org",
-      });
-
-      // Build transaction XDR
-      const txXdr = client.setProfile(address, values.username, values.creatorToken || address);
-
+      const creatorToken = values.creatorToken || address;
+      const txXdr = await profileClient().prepareSetProfileTx(address, values.username, creatorToken);
       const signedXdr = await signTransaction(txXdr, {
-        network: "TESTNET",
+        networkPassphrase,
         accountToSign: address,
       });
 
-      const networkPassphrase =
-        process.env.NEXT_PUBLIC_NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015";
-      const server = new rpcModule.Server(
-        process.env.NEXT_PUBLIC_RPC_URL ?? "https://soroban-testnet.stellar.org"
-      );
-
+      const server = new rpcModule.Server(rpcUrl);
       const tx = new Transaction(signedXdr, networkPassphrase);
       const result = await server.sendTransaction(tx);
 
-      if (result.status === "ERROR" || result.status === "DUPLICATE") {
+      if (result.status !== "PENDING" && result.status !== "DUPLICATE") {
         throw new Error(`Profile registration rejected: ${result.status}`);
       }
 
@@ -74,12 +79,12 @@ export function ProfileSection({ address }: ProfileSectionProps) {
       setSuccessMessage("Profile updated successfully!");
       setInitialValues({
         username: values.username,
-        creatorToken: values.creatorToken || address,
+        creatorToken,
       });
-      setTimeout(() => setSuccessMessage(""), 3000);
+
     } catch (error) {
       console.error("Failed to update profile:", error);
-      setErrorMessage("Failed to update profile. Please try again.");
+      setErrorMessage("Save unconfirmed. Check your wallet and connection, then retry if the update is missing.");
     }
   }
 
@@ -103,13 +108,11 @@ export function ProfileSection({ address }: ProfileSectionProps) {
         </div>
       )}
 
-      {errorMessage && (
-        <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm" role="alert">
-          {errorMessage}
-        </div>
-      )}
-
-      <ProfileForm onSubmit={handleSubmit} initialValues={initialValues} />
+      <ProfileForm
+        onSubmit={handleSubmit}
+        initialValues={initialValues}
+        submitError={errorMessage}
+      />
 
       {initialValues.creatorToken && (
         <div className="mt-4 p-3 bg-gray-50 rounded-lg">

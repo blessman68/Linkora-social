@@ -199,6 +199,8 @@ export interface BackfillConfig {
 }
 
 export interface RawEventsRetentionCfg {
+  /** Completed UTC months to keep on timestamptz parents. Unset disables monthly deletion. */
+  retentionMonths?: number;
   /** Number of ledgers to retain. Default 4 000 000 (≈ 231 days). */
   retentionLedgers: number;
   /** Ledger range per partition. Default 1 000 000. */
@@ -254,6 +256,9 @@ export function loadConfig(): IndexerConfig {
     },
 
     rawEventsRetention: {
+      retentionMonths: process.env.RAW_EVENTS_RETENTION_MONTHS
+        ? optionalNonNegInt("RAW_EVENTS_RETENTION_MONTHS", 0)
+        : undefined,
       retentionLedgers: optionalInt("RAW_EVENTS_RETENTION_LEDGERS", 4_000_000),
       partitionSize: optionalInt("RAW_EVENTS_PARTITION_SIZE", 1_000_000),
       archiveOnly: process.env.RAW_EVENTS_ARCHIVE_ONLY === "true",

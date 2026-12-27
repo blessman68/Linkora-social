@@ -78,13 +78,7 @@ export function Feed({ posts, loading, onLike, onTip, likedPosts = new Set() }: 
     action(postId);
   };
 
-  // Create guarded callback wrappers for PostCard
-  const createGuardedCallback = (callback: ((postId: number) => void) | undefined, postId: number) => {
-    if (!callback) return undefined;
-    return () => guardedWrite(() => callback(postId));
-  };
-
-  if (loading) {
+  if (loading && posts.length === 0) {
     return (
       <div style={styles.container}>
         {[1, 2, 3].map((i) => (

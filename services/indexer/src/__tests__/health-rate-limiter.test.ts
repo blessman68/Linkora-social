@@ -14,10 +14,15 @@ import type { Database } from "../db";
 
 const stubDb = {} as Database;
 
-/** A Pool that answers SELECT 1 and reports empty pool stats. */
+const tables = [
+  "raw_events", "indexer_cursor", "indexer_state", "device_tokens", "sent_notifications",
+  "blocks", "dm_keys", "notification_preferences", "webhook_subscriptions",
+];
 function stubPool(): Pool {
   return {
-    query: jest.fn().mockResolvedValue({ rows: [{ "?column?": 1 }] }),
+    query: jest.fn(async (sql: string) => ({
+      rows: sql.includes("pg_tables") ? tables.map(tablename => ({ tablename })) : [{ count: 1 }],
+    })),
     totalCount: 1,
     idleCount: 1,
     waitingCount: 0,
@@ -81,4 +86,33 @@ describe("GET /health rateLimiter component", () => {
     expect(res.body.degraded).toBe(true);
     expect(res.body.checks.rateLimiter).toEqual({ store: "memory", shared: false });
   });
+});
+
+
+it("rechecks schema compatibility after failures and keeps liveness independent", async () => {
+  const pool = stubPool();
+  const query = pool.query as jest.Mock;
+  const monitor = new HealthMonitor(pool, "https://rpc.example",
+    () => ({ store: "redis", shared: true }), null);
+  const app = createApp(stubDb, pool, monitor);
+  const rpc = jest.spyOn(global, "fetch").mockResolvedValue({ ok: true } as Response);
+  try {
+    await request(app).get("/health/ready").expect(200);
+    query.mockResolvedValueOnce({ rows: [] });
+    const stale = await request(app).get("/health/ready").expect(503);
+    expect(stale.body.checks.database.reason).toBe("unsupported_schema");
+
+    query.mockRejectedValueOnce(new Error("private database details"));
+    query.mockClear();
+    await request(app).get("/health/live").expect(200);
+    expect(query).not.toHaveBeenCalled();
+    const offline = await request(app).get("/health/ready").expect(503);
+    expect(offline.body.checks.database.reason).toBe("database_unreachable");
+    expect(offline.text).not.toContain("private database details");
+
+    const recovered = await request(app).get("/health/ready").expect(200);
+    expect(recovered.body.checks.database.reason).toBeUndefined();
+  } finally {
+    rpc.mockRestore();
+  }
 });

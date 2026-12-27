@@ -10,6 +10,7 @@ export interface GracefulShutdownOptions {
   abortController: AbortController;
   scoreRefreshStop: () => void;
   detachNotificationDispatcher: () => void;
+  closeQueryCache?: () => Promise<void>;
   stopWebhookDispatcher?: () => Promise<void>;
   shutdownTimeoutMs?: number;
   onSignal?: (signal: string) => void;
@@ -28,11 +29,13 @@ export class GracefulShutdown {
   private readonly onSignal?: (signal: string) => void;
   private readonly shutdownFlag?: { active: boolean };
 
-  private _isShuttingDown = false;
+  private readonly closeQueryCache?: () => Promise<void>;
+  private shutdownPromise?: Promise<void>;
   private inFlightRequests = 0;
   private inFlightResolve: (() => void) | null = null;
 
   constructor(opts: GracefulShutdownOptions) {
+    this.closeQueryCache = opts.closeQueryCache;
     this.httpServer = opts.httpServer;
     this.pgPool = opts.pgPool;
     this.wsHandle = opts.wsHandle;
@@ -46,13 +49,18 @@ export class GracefulShutdown {
 
     this.httpServer.on("request", (_req, res) => {
       this.inFlightRequests++;
-      res.on("finish", () => this.requestComplete());
-      res.on("close", () => this.requestComplete());
+      const complete = () => {
+        res.off("finish", complete);
+        res.off("close", complete);
+        this.requestComplete();
+      };
+      res.once("finish", complete);
+      res.once("close", complete);
     });
   }
 
   get isShuttingDown(): boolean {
-    return this._isShuttingDown;
+    return this.shutdownPromise !== undefined;
   }
 
   get activeRequestCount(): number {
@@ -72,60 +80,56 @@ export class GracefulShutdown {
     process.on("SIGINT", () => void this.shutdown("SIGINT"));
   }
 
-  async shutdown(signal: string): Promise<void> {
-    if (this._isShuttingDown) return;
-    this._isShuttingDown = true;
-    if (this.shutdownFlag) this.shutdownFlag.active = true;
-
-    logger.info({ signal, shutdownTimeoutMs: this.shutdownTimeoutMs }, "Shutdown initiated");
-
-    this.onSignal?.(signal);
-
-    this.scoreRefreshStop();
-    this.detachNotificationDispatcher();
-    const stopWebhookDispatcher = this.stopWebhookDispatcher?.() ?? Promise.resolve();
-
-    this.abortController.abort();
-
-    logger.info({ activeRequests: this.inFlightRequests }, "Stopping HTTP server");
-    this.httpServer.close();
-
-    const wsClose = this.wsHandle.close().then(() => {
-      logger.info("WebSocket server closed");
-    });
-
-    const drainPromise = new Promise<void>((resolve) => {
-      if (this.inFlightRequests <= 0) {
-        resolve();
-      } else {
-        this.inFlightResolve = resolve;
-      }
-    });
-
-    const pgClose = drainPromise
-      .then(() => stopWebhookDispatcher)
-      .then(() => {
-        logger.info("In-flight requests drained, closing PostgreSQL pool");
-        return this.pgPool.end();
-      })
-      .then(() => {
-        logger.info("PostgreSQL pool closed");
-      });
-
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<void>((_, reject) => {
-      timeoutId = setTimeout(() => reject(new Error("Shutdown timed out")), this.shutdownTimeoutMs);
-    });
-
-    try {
-      const cacheClose = this.closeQueryCache?.() ?? Promise.resolve();
-      await Promise.race([Promise.all([wsClose, pgClose, cacheClose]), timeout]);
-      if (timeoutId) clearTimeout(timeoutId);
-      logger.info({ signal }, "Shutdown complete");
-      process.exit(0);
-    } catch {
-      logger.error({ signal }, "Shutdown timed out, forcing exit");
-      process.exit(1);
+  shutdown(signal: string): Promise<void> {
+    if (!this.shutdownPromise) {
+      if (this.shutdownFlag) this.shutdownFlag.active = true;
+      // Publish the promise before any callback can re-enter shutdown.
+      this.shutdownPromise = Promise.resolve().then(() => this.drain(signal));
     }
+    return this.shutdownPromise;
+  }
+
+  private async drain(signal: string): Promise<void> {
+    let failed = false;
+    const run = async (step: string, handler: () => unknown) => {
+      try {
+        await handler();
+      } catch (err) {
+        failed = true;
+        logger.error({ step, err }, "Shutdown handler failed");
+      }
+    };
+
+    const cleanup = async () => {
+      await run("signal", () => this.onSignal?.(signal));
+      await run("scores", this.scoreRefreshStop);
+      await run("notifications", this.detachNotificationDispatcher);
+      const webhooks = run("webhooks", () => this.stopWebhookDispatcher?.());
+      await run("events", () => this.abortController.abort());
+      await run("http", () => this.httpServer.close());
+      const sockets = run("websockets", () => this.wsHandle.close());
+      const requests = new Promise<void>((resolve) => {
+        if (this.inFlightRequests === 0) resolve();
+        else this.inFlightResolve = resolve;
+      });
+      await Promise.all([requests, sockets, webhooks]);
+      await run("cache", () => this.closeQueryCache?.());
+      await run("postgres", () => this.pgPool.end());
+    };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Shutdown timed out")), this.shutdownTimeoutMs);
+    });
+    try {
+      await Promise.race([cleanup(), timeout]);
+      logger.info({ signal, failed }, "Shutdown complete");
+    } catch (err) {
+      failed = true;
+      logger.error({ signal, err }, "Shutdown timed out, forcing exit");
+    } finally {
+      clearTimeout(timer);
+    }
+    process.exit(failed ? 1 : 0);
   }
 }

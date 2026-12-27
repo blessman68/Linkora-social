@@ -1,4 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { StyleSheet, View } from "react-native";
 
 import { TxToast, type TxToastKind } from "../components/TxToast";
@@ -87,6 +95,20 @@ export function ToastProvider({ children }: { children: React.ReactNode }): JSX.
     [showToast]
   );
 
+  /**
+   * Auto-dismiss with pause/resume support.
+   *
+   * We track how much time remains so that when the user lifts their finger
+   * the remaining (not full) duration is used for the restart timer.  This
+   * prevents a situation where every touch re-arms the full duration, which
+   * would let a user keep the toast alive indefinitely by tapping repeatedly.
+   *
+   * Refs are used for the mutable bookkeeping values so the effect does not
+   * need to re-run (and cancel/re-arm the timer) on every render.
+   */
+  const remainingMsRef = useRef<number | null>(null);
+  const pausedAtRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (!toast || toast.persistent) return undefined;
     // Pending toasts are persistent — they wait for showSuccess / showError.
@@ -99,9 +121,15 @@ export function ToastProvider({ children }: { children: React.ReactNode }): JSX.
           ? ERROR_DURATION_MS
           : DEFAULT_DURATION_MS);
     const timer = setTimeout(() => {
-      if (!paused) dismissToast();
-    }, durationMs);
-    return () => clearTimeout(timer);
+      dismissToast();
+    }, remaining);
+
+    return () => {
+      // When the timer is cancelled (e.g. user pauses again) record remaining.
+      const spent = Date.now() - startedAt;
+      remainingMsRef.current = Math.max(0, remaining - spent);
+      clearTimeout(timer);
+    };
   }, [dismissToast, paused, toast]);
 
   const value = useMemo<ToastContextValue>(

@@ -1,6 +1,7 @@
+import { AppState } from "react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Post } from "../components/PostCard";
-import { initDatabase, getCachedPosts, evictStaleCache } from "../utils/db";
+import { initDatabase, getCachedPosts } from "../utils/db";
 import { fetchAndCachePosts } from "../utils/sync";
 
 const PAGE_SIZE = 10;
@@ -46,12 +47,15 @@ export interface UseFeedReturn {
   refresh: () => void;
 }
 
-export function useFeed(): UseFeedReturn {
+export function useFeed(offline?: boolean): UseFeedReturn {
   const [posts, setPosts] = useState<Post[]>([]);
   const [activity, setActivity] = useState<"refresh" | "page" | null>("refresh");
   const [error, setError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
 
+  const disconnected = useRef(offline);
+  const lastRefresh = useRef<number | null>(null);
+  const refreshing = useRef(false);
   const generation = useRef(0);
   const running = useRef(false);
   const mounted = useRef(false);
@@ -60,7 +64,9 @@ export function useFeed(): UseFeedReturn {
   const visibleLimit = useRef(PAGE_SIZE);
 
   const syncWithNetwork = useCallback(async (refresh: boolean) => {
+    if (refresh && running.current && refreshing.current) return;
     if (refresh) generation.current++;
+    refreshing.current = refresh;
     if (running.current) {
       if (refresh) {
         setActivity("refresh");
@@ -88,17 +94,22 @@ export function useFeed(): UseFeedReturn {
           setPosts(cached);
         }
 
+        if (disconnected.current) {
+          setError("Offline mode. Serving cached posts.");
+          continue;
+        }
         const page = await fetchAndCachePosts(
           PAGE_SIZE,
           replace ? 0 : (cursor.current ?? 0),
           isCurrent
         );
         if (!isCurrent()) continue;
-        if (replace) await evictStaleCache();
+        // First-page reconciliation already removes stale synced rows.
 
         const limit = replace ? PAGE_SIZE : visibleLimit.current + PAGE_SIZE;
         const cached = await getCachedPosts(limit, 0);
         if (!isCurrent()) continue;
+        if (replace) lastRefresh.current = Date.now();
         const nextCursor = page.length === PAGE_SIZE ? page[page.length - 1].timestamp : null;
         cursor.current = nextCursor;
         visibleLimit.current = limit;
@@ -118,12 +129,25 @@ export function useFeed(): UseFeedReturn {
 
   useEffect(() => {
     mounted.current = true;
+    disconnected.current = offline;
+    if (offline) lastRefresh.current = null;
     void syncWithNetwork(true);
+    // Only the feed screen supplies connectivity. Profile consumers share its cache.
+    const subscription =
+      offline === undefined
+        ? undefined
+        : AppState.addEventListener("change", (state) => {
+            if (state !== "active" || offline) return;
+            if (lastRefresh.current === null || Date.now() - lastRefresh.current >= 30_000) {
+              void syncWithNetwork(true);
+            }
+          });
     return () => {
+      subscription?.remove();
       mounted.current = false;
       generation.current++;
     };
-  }, [syncWithNetwork]);
+  }, [offline, syncWithNetwork]);
 
   useEffect(() => {
     let active = true;
