@@ -1,3 +1,4 @@
+import type { QueryCache } from "../cache";
 import express, { Request, Response, NextFunction } from "express";
 import helmet from "helmet";
 import { Pool as PgPool } from "pg";
