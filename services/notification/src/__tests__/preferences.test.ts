@@ -1,3 +1,4 @@
+import { dispatch } from "../dispatcher";
 import { Pool } from "pg";
 import {
   getUserPreferences,
@@ -474,4 +475,54 @@ describe("Notification Preferences Engine", () => {
       });
     });
   });
+});
+
+it("fills missing types and preserves global and category opt-outs across a legacy save", async () => {
+  const address = "legacy";
+  let row = {
+    browser_push_enabled: true,
+    push_enabled: false,
+    preferences: { new_likes: false },
+  };
+  const query = jest.fn(async (sql: string, params: any[] = []) => {
+    if (sql.includes("INSERT INTO")) {
+      row = { browser_push_enabled: params[1], push_enabled: params[8],
+        preferences: JSON.parse(params[11]) };
+    }
+    return { rows: sql.includes("SELECT *") ? [row] : [] };
+  });
+  setDatabasePool({ query } as unknown as Pool);
+  try {
+    const original = await getUserPreferences(address);
+    expect(original.channels.push).toBe(false);
+    expect(original.types?.new_likes?.inapp_enabled).toBe(false);
+    await setUserPreferences(parsePreferencesInput(original, original));
+    clearPreferencesStore();
+    const saved = await getUserPreferences(address);
+    expect(saved.channels.push).toBe(false);
+    expect(saved.types?.new_likes?.push_enabled).toBe(false);
+    expect(saved.types?.governance_updates).toEqual(defaultPreferences.types?.governance_updates);
+    expect(row.preferences).toEqual(saved.types);
+  } finally {
+    setDatabasePool(undefined);
+    clearPreferencesStore();
+  }
+});
+
+it("merges a partial in-memory type map without enabling restricted deliveries", async () => {
+  setDatabasePool(undefined);
+  const userAddress = "partial";
+  await setUserPreferences({
+    userAddress,
+    channels: { push: false, email: false, inApp: true },
+    types: { new_likes: { push_enabled: true, email_enabled: false, inapp_enabled: false } },
+  });
+  const saved = await getUserPreferences(userAddress);
+  expect(saved.types?.governance_updates).toEqual(defaultPreferences.types?.governance_updates);
+  const sender = { send: jest.fn().mockResolvedValue(undefined) };
+  const message = { recipient: userAddress, title: "fixture", body: "fixture" };
+  await dispatch({ ...message, type: "new_likes" }, sender);
+  await dispatch({ ...message, type: "governance_updates" }, sender);
+  expect(sender.send).toHaveBeenCalledTimes(1);
+  expect(sender.send).toHaveBeenCalledWith("in-app", expect.objectContaining({ type: "governance_updates" }));
 });
