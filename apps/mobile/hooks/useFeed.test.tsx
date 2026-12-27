@@ -104,3 +104,28 @@ describe("useFeed", () => {
     expect(mockedFetchAndCachePosts).toHaveBeenNthCalledWith(4, 10, 110, expect.any(Function));
   });
 });
+
+it("keeps cached posts offline and shares the reconnect refresh", async () => {
+  mockedFetchAndCachePosts.mockReset();
+  mockedGetCachedPosts.mockResolvedValue([post("1")]);
+  const { result, rerender } = renderHook((offline: boolean) => useFeed(offline), {
+    initialProps: true,
+  });
+  await waitFor(() => expect(result.current.posts).toEqual([post("1")]));
+  expect(mockedFetchAndCachePosts).not.toHaveBeenCalled();
+
+  let finish!: (posts: ReturnType<typeof page>) => void;
+  mockedFetchAndCachePosts.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+  );
+  rerender(false);
+  await waitFor(() => expect(mockedFetchAndCachePosts).toHaveBeenCalledTimes(1));
+  act(() => result.current.refresh());
+  mockedGetCachedPosts.mockResolvedValue(page(10));
+  await act(async () => finish(page(10)));
+  await waitFor(() => expect(result.current.posts).toEqual(page(10)));
+  expect(mockedFetchAndCachePosts).toHaveBeenCalledTimes(1);
+});

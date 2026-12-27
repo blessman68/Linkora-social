@@ -33,6 +33,7 @@ const ALL_TABLES = [
   "blocks",
   "dm_keys",
   "notification_preferences",
+  "webhook_subscriptions",
 ];
 
 function makePool(tables: string[], hasContentTsv = true): Pool {

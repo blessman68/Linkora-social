@@ -173,7 +173,8 @@ export function NotificationsSection({ address }: { address: string }) {
         )}
 
         {/* Notification Types */}
-        <div className="space-y-3">
+        <fieldset className="min-w-0 divide-y divide-gray-200">
+          <legend className="text-sm font-semibold">Browser push alerts</legend>
           <NotificationToggle
             label="New Followers"
             description="When someone follows you"
@@ -210,7 +211,7 @@ export function NotificationsSection({ address }: { address: string }) {
             checked={settings.governanceUpdates}
             onChange={() => handleToggleSetting("governanceUpdates")}
           />
-        </div>
+        </fieldset>
       </div>
     </section>
   );
@@ -232,13 +233,13 @@ function NotificationToggle({ label, description, checked, onChange }: Notificat
     <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 py-2">
       {/* Label section grows and wraps naturally; min-w-0 prevents overflow. */}
       <div className="min-w-0 flex-1">
-        <label
-          htmlFor={id}
-          className="block text-sm font-medium text-gray-900 cursor-pointer"
-        >
+        <label htmlFor={id} className="block text-sm font-medium text-gray-900 cursor-pointer">
           {label}
+          <span className="block text-xs font-normal">Browser push</span>
         </label>
-        <p className="text-xs text-gray-500 mt-0.5">{description}</p>
+        <p id={`${id}-description`} className="text-xs text-gray-500 mt-0.5">
+          {description}
+        </p>
       </div>
       {/* Switch is flex-shrink-0 so it never collapses at narrow widths. */}
       <button
@@ -249,7 +250,7 @@ function NotificationToggle({ label, description, checked, onChange }: Notificat
         }`}
         role="switch"
         aria-checked={checked}
-        aria-label={`Toggle ${label}`}
+        aria-describedby={`${id}-description`}
       >
         <span
           className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${

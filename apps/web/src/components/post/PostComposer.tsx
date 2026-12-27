@@ -46,6 +46,7 @@ export function PostComposer({
   characterLimit = 280,
   onLimitExceeded,
 }: PostComposerProps) {
+  const counterId = React.useId();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -76,12 +77,14 @@ export function PostComposer({
         <div className="relative">
           <AutoResizeTextarea
             ref={textareaRef}
+            aria-describedby={counterId}
+            aria-invalid={utf8Bytes(content) > characterLimit}
             value={content}
             onChange={(e) => onChangeContent(e.target.value)}
             placeholder="What's happening?"
           />
-          <div className="absolute bottom-2 right-3">
-            <CharacterCounter value={content} max={characterLimit} />
+          <div className="text-right">
+            <CharacterCounter id={counterId} value={content} max={characterLimit} />
           </div>
         </div>
       </div>

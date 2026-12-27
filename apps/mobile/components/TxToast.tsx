@@ -36,6 +36,7 @@
  */
 import React, { useEffect, useMemo, useRef } from "react";
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   Animated,
   Linking,
@@ -164,6 +165,18 @@ const iconStyles = StyleSheet.create({
 export function TxToast({ toast, onDismiss, onPauseChange, theme }: TxToastProps) {
   const translateY = useRef(new Animated.Value(-24)).current;
   const opacity = useRef(new Animated.Value(0)).current;
+  /** Whether a screen reader is currently running — used to suppress auto-dismiss while focused. */
+  const screenReaderActiveRef = useRef(false);
+
+  useEffect(() => {
+    AccessibilityInfo.isScreenReaderEnabled().then((enabled) => {
+      screenReaderActiveRef.current = enabled;
+    });
+    const subscription = AccessibilityInfo.addEventListener("screenReaderChanged", (enabled) => {
+      screenReaderActiveRef.current = enabled;
+    });
+    return () => subscription.remove();
+  }, []);
 
   const explorerUrl = useMemo(() => {
     if (!toast.txHash) return null;
@@ -234,6 +247,7 @@ export function TxToast({ toast, onDismiss, onPauseChange, theme }: TxToastProps
       onTouchStart={() => onPauseChange?.(true)}
       onTouchEnd={() => onPauseChange?.(false)}
       onTouchCancel={() => onPauseChange?.(false)}
+      onAccessibilityEscape={onDismiss}
     >
       {/* Left colour accent bar — colour varies per state */}
       <View
@@ -266,10 +280,12 @@ export function TxToast({ toast, onDismiss, onPauseChange, theme }: TxToastProps
             accessibilityRole="link"
             accessibilityLabel="Open transaction on Stellar Expert"
             onPress={() => Linking.openURL(explorerUrl).catch(() => undefined)}
+            onFocus={() => onPauseChange?.(true)}
+            onBlur={() => onPauseChange?.(false)}
             style={styles.linkWrap}
           >
             <Text style={[styles.link, { color: theme.colors.brand.secondary }]}>
-              {shortHash(toast.txHash ?? "")}
+              {shortHash(toast.txHash ?? "")} ↗
             </Text>
           </Pressable>
         ) : null}

@@ -141,7 +141,15 @@ function formatPreferencesResponse(
   prefs: UserNotificationPreferences
 ): UserNotificationPreferences {
   const address = prefs.userAddress;
-  const types = prefs.types ?? createDefaultTypePreferences();
+  const types = { ...prefs.types };
+  for (const type of SUPPORTED_NOTIFICATION_TYPES) {
+    const legacy = prefs[type as keyof UserNotificationPreferences];
+    types[type] = {
+      ...defaultChannelPreferences,
+      ...(typeof legacy === "boolean" ? { push_enabled: legacy, inapp_enabled: legacy } : {}),
+      ...types[type],
+    };
+  }
   return {
     ...prefs,
     address,
@@ -168,49 +176,10 @@ function formatPreferencesResponse(
 
 function rowToPreferences(address: string, row: any): UserNotificationPreferences {
   const types = createDefaultTypePreferences();
-
-  // First populate from boolean columns in migration 011
-  if (row.new_followers !== undefined) {
-    types["new_followers"] = {
-      push_enabled: Boolean(row.new_followers),
-      email_enabled: false,
-      inapp_enabled: Boolean(row.new_followers),
-    };
-  }
-  if (row.new_likes !== undefined) {
-    types["new_likes"] = {
-      push_enabled: Boolean(row.new_likes),
-      email_enabled: false,
-      inapp_enabled: Boolean(row.new_likes),
-    };
-  }
-  if (row.new_comments !== undefined) {
-    types["new_comments"] = {
-      push_enabled: Boolean(row.new_comments),
-      email_enabled: false,
-      inapp_enabled: Boolean(row.new_comments),
-    };
-  }
-  if (row.direct_messages !== undefined) {
-    types["direct_messages"] = {
-      push_enabled: Boolean(row.direct_messages),
-      email_enabled: false,
-      inapp_enabled: Boolean(row.direct_messages),
-    };
-  }
-  if (row.pool_activity !== undefined) {
-    types["pool_activity"] = {
-      push_enabled: Boolean(row.pool_activity),
-      email_enabled: false,
-      inapp_enabled: Boolean(row.pool_activity),
-    };
-  }
-  if (row.governance_updates !== undefined) {
-    types["governance_updates"] = {
-      push_enabled: Boolean(row.governance_updates),
-      email_enabled: false,
-      inapp_enabled: Boolean(row.governance_updates),
-    };
+  for (const type of SUPPORTED_NOTIFICATION_TYPES) {
+    if (typeof row[type] === "boolean") {
+      types[type] = { ...defaultChannelPreferences, push_enabled: row[type], inapp_enabled: row[type] };
+    }
   }
 
   // Then if a JSON preferences column exists, overlay it
@@ -225,7 +194,9 @@ function rowToPreferences(address: string, row: any): UserNotificationPreference
 
   if (preferencesObj && typeof preferencesObj === "object") {
     for (const [key, val] of Object.entries(preferencesObj)) {
-      if (val && typeof val === "object") {
+      if (typeof val === "boolean") {
+        types[key] = { ...defaultChannelPreferences, push_enabled: val, inapp_enabled: val };
+      } else if (val && typeof val === "object") {
         types[key] = {
           push_enabled:
             (val as any).push_enabled ??
@@ -534,7 +505,7 @@ export function parsePreferencesInput(
   existing: UserNotificationPreferences,
   body: any
 ): UserNotificationPreferences {
-  const types: Record<string, ChannelPreferences> = { ...existing.types };
+  const types = { ...formatPreferencesResponse(existing).types };
 
   let pushEnabled = existing.push_enabled ?? existing.channels?.push ?? true;
   let emailEnabled = existing.email_enabled ?? existing.channels?.email ?? false;
@@ -555,7 +526,12 @@ export function parsePreferencesInput(
   if (typeof body.email_enabled === "boolean") emailEnabled = body.email_enabled;
   if (typeof body.inapp_enabled === "boolean") inappEnabled = body.inapp_enabled;
   if (typeof body.in_app_enabled === "boolean") inappEnabled = body.in_app_enabled;
-  if (typeof body.browser_push_enabled === "boolean") pushEnabled = body.browser_push_enabled;
+  // A round-tripped legacy browser flag must not override an explicit global setting.
+  if (typeof body.browser_push_enabled === "boolean" &&
+      typeof body.push_enabled !== "boolean" && typeof body.push !== "boolean" &&
+      typeof body.channels?.push !== "boolean") {
+    pushEnabled = body.browser_push_enabled;
+  }
 
   // Handle types object { types: { new_followers: { push_enabled, email_enabled, inapp_enabled } } } or { preferences: { ... } }
   const typesInput =
@@ -613,7 +589,11 @@ export function parsePreferencesInput(
     inapp_enabled: inappEnabled,
     types,
     browser_push_enabled:
-      body.browser_push_enabled !== undefined ? Boolean(body.browser_push_enabled) : pushEnabled,
+      typeof body.browser_push_enabled === "boolean"
+        ? body.browser_push_enabled
+        : pushEnabled === existing.channels.push
+          ? existing.browser_push_enabled ?? pushEnabled
+          : pushEnabled,
     emailAddress: body.emailAddress ?? existing.emailAddress,
     pushTokens: body.pushTokens ?? existing.pushTokens,
     updated_at: new Date().toISOString(),

@@ -8,7 +8,7 @@
  */
 
 import { ScoreRefreshService } from "../score-refresh";
-import { scoreRefreshDeferredTotal } from "../metrics";
+import { scoreRefreshDeferredTotal, scoreRefreshSkippedTotal } from "../metrics";
 
 // ── Fake Pool / Client ───────────────────────────────────────────────────────
 
@@ -138,4 +138,40 @@ describe("ScoreRefreshService.refreshScores", () => {
     expect(client.queries.filter((q) => q.includes("REFRESH MATERIALIZED VIEW"))).toHaveLength(3);
     expect(scoreRefreshDeferredTotal.getValue()).toBe(2);
   });
+});
+
+jest.mock("node-cron", () => ({
+  schedule: (_expression: string, tick: () => void) => {
+    const timer = setInterval(tick, 300_000);
+    return { stop: () => clearInterval(timer) };
+  },
+}));
+
+it("skips two ticks during a slow refresh and resumes after rejection", async () => {
+  jest.useFakeTimers();
+  scoreRefreshSkippedTotal.reset();
+  const client = new FakeClient();
+  let rejectRefresh!: (error: Error) => void;
+  const held = new Promise<never>((_, reject) => {
+    rejectRefresh = reject;
+  });
+  const query = jest.spyOn(client, "query");
+  query.mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [] });
+  query.mockReturnValueOnce(held);
+  const service = makeService(client);
+  try {
+    service.start();
+    await jest.advanceTimersByTimeAsync(600_001);
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(scoreRefreshSkippedTotal.getValue()).toBe(2);
+
+    rejectRefresh(new Error("database unavailable"));
+    await jest.advanceTimersByTimeAsync(300_000);
+    expect(client.queries).toContain("ROLLBACK");
+    expect(client.queries).toContain("COMMIT");
+    expect(scoreRefreshSkippedTotal.getValue()).toBe(2);
+  } finally {
+    service.stop();
+    jest.useRealTimers();
+  }
 });

@@ -1,5 +1,7 @@
 # Bridge API Reference
 
+For the mobile WebView, see the [request lifecycle and sequence diagram](REQUEST_LIFECYCLE.md). Its injected API uses `call(method, payload)` and has its own error codes.
+
 The Linkora Bridge is the communication channel between the host shell (web or mobile) and a mini-app running in a sandboxed iframe. The shell injects `window.LinkoraBridge` and dispatches a `linkora:ready` message event once the handshake is complete.
 
 All methods return Promises and reject with a structured error object (`{ code, message }`) on failure.

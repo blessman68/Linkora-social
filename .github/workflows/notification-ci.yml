@@ -17,7 +17,13 @@ jobs:
   notification-ci:
     name: Notification Service — lint, typecheck, test
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 8
+    services:
+      mailhog:
+        image: mailhog/mailhog:v1.0.1
+        ports:
+          - 1025:1025
+          - 8025:8025
 
     defaults:
       run:
@@ -40,6 +46,12 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Verify SMTP capture and unavailable sink
+        timeout-minutes: 1
+        env:
+          SMTP_CAPTURE: "1"
+        run: pnpm exec jest --runInBand smtp-capture.test.ts
 
       - name: Lint notification service
         run: pnpm run lint

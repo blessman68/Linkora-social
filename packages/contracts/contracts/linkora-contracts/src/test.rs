@@ -33,6 +33,38 @@ fn upload_upgrade_wasm(env: &Env) -> BytesN<32> {
 }
 
 #[test]
+fn test_reputation_overflow_rollback() {
+    let env = Env::default();
+    env.ledger().with_mut(|l| l.sequence_number = 100);
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let user = Address::generate(&env);
+    let decay_cursor = || {
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get::<_, u32>(&StorageKey::ReputationDecayLedger(user.clone()))
+        })
+    };
+
+    assert_eq!(client.update_reputation_score(&admin, &user, &10), 10);
+    assert_eq!(client.update_reputation_score(&admin, &user, &-11), 0);
+    assert_eq!(client.get_reputation_score(&user), 0);
+    let score = client.update_reputation_score(&admin, &user, &i64::MAX);
+    assert_eq!(score, i64::MAX);
+    assert_eq!(client.get_reputation_score(&user), score);
+    let cursor = decay_cursor();
+    assert_eq!(cursor, Some(100));
+
+    env.ledger().with_mut(|l| l.sequence_number = 101);
+    assert!(client
+        .try_update_reputation_score(&admin, &user, &1)
+        .is_err());
+    assert_eq!(client.get_reputation_score(&user), score);
+    assert_eq!(decay_cursor(), cursor);
+}
+
+#[test]
 fn test_reputation_score_clamps_at_zero_and_decays_per_window() {
     let env = Env::default();
     env.mock_all_auths();
@@ -49,6 +81,44 @@ fn test_reputation_score_clamps_at_zero_and_decays_per_window() {
 }
 
 #[test]
+fn test_reputation_decay_preserves_partial_windows_across_calls() {
+    const START: u32 = 100;
+    const WINDOW: u32 = 17_280;
+
+    let env = Env::default();
+    env.ledger().with_mut(|l| l.sequence_number = START);
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let user = Address::generate(&env);
+    let key = StorageKey::ReputationDecayLedger(user.clone());
+    let cursor = || {
+        env.as_contract(&client.address, || {
+            env.storage().persistent().get::<_, u32>(&key)
+        })
+    };
+
+    assert_eq!(
+        client.update_reputation_score(&admin, &user, &10_000),
+        10_000
+    );
+    assert_eq!(cursor(), Some(START));
+
+    for (elapsed, score, consumed) in [
+        (WINDOW - 1, 10_000, 0),
+        (WINDOW + WINDOW / 2, 9_500, WINDOW),
+        (2 * WINDOW, 9_025, 2 * WINDOW),
+    ] {
+        env.ledger()
+            .with_mut(|l| l.sequence_number = START + elapsed);
+        for _ in 0..2 {
+            assert_eq!(client.apply_reputation_decay(&admin, &user), score);
+            assert_eq!(client.get_reputation_score(&user), score);
+            assert_eq!(cursor(), Some(START + consumed));
+        }
+    }
+}
+
+#[test]
 #[should_panic]
 fn test_reputation_score_overflow_is_rejected() {
     let env = Env::default();
@@ -57,6 +127,34 @@ fn test_reputation_score_overflow_is_rejected() {
     let user = Address::generate(&env);
     client.update_reputation_score(&admin, &user, &i64::MAX);
     client.update_reputation_score(&admin, &user, &1);
+}
+
+#[test]
+fn test_bans_are_independent_across_accounts() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = 100;
+        ledger.timestamp = 1_700_000_000;
+    });
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+
+    let check = |first_banned: bool, second_banned: bool| {
+        assert_eq!(client.is_banned(&first), first_banned);
+        assert_eq!(client.is_banned(&second), second_banned);
+    };
+
+    check(false, false);
+    client.ban(&admin, &first);
+    check(true, false);
+    client.ban(&admin, &second);
+    check(true, true);
+    client.unban(&admin, &first);
+    check(false, true);
+    client.ban(&admin, &first);
+    check(true, true);
 }
 
 #[test]
@@ -97,6 +195,40 @@ fn test_ban_prevents_post_creation() {
     let banned = Address::generate(&env);
     client.ban(&admin, &banned);
     client.create_post(&banned, &String::from_str(&env, "blocked"));
+}
+
+#[test]
+fn test_claim_only_consumes_one_recipient_epoch_pair() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_sequence_number(100);
+    let (client, admin, _) = setup_contract(&env);
+    let token = setup_token(&env, &admin);
+    let creator = Address::generate(&env);
+    let other = Address::generate(&env);
+    let mut claims = Map::new(&env);
+    claims.set(creator.clone(), 300);
+    claims.set(other.clone(), 125);
+    let first = client.distribute_rewards(&admin, &token, &claims);
+
+    env.ledger().set_sequence_number(200);
+    claims.set(creator.clone(), 700);
+    claims.set(other.clone(), 250);
+    let second = client.distribute_rewards(&admin, &token, &claims);
+    assert_ne!(first, second);
+    let entitlements = |user: &Address| {
+        (
+            client.get_claimable_reward(user, &first),
+            client.get_claimable_reward(user, &second),
+        )
+    };
+    assert_eq!(entitlements(&creator), (300, 700));
+    assert_eq!(entitlements(&other), (125, 250));
+
+    assert_eq!(client.claim_reward(&creator, &first), 300);
+    assert_eq!(TokenClient::new(&env, &token).balance(&creator), 300);
+    assert_eq!(entitlements(&creator), (0, 700));
+    assert_eq!(entitlements(&other), (125, 250));
 }
 
 #[test]
@@ -980,6 +1112,40 @@ fn test_tip_block_multiple_blocked_tippers_panic_independently() {
 }
 
 #[test]
+fn test_reduced_bio_limit_preserves_existing_profile_and_last_accepted_bio() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = 100;
+        ledger.timestamp = 1_700_000_000;
+    });
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let user = Address::generate(&env);
+    let token = Address::generate(&env);
+    let username = String::from_str(&env, "alice");
+    client.set_profile(&user, &username, &token);
+    assert_eq!(client.get_max_bio_len(), MAX_BIO_LEN);
+    let original = String::from_str(&env, &"a".repeat(MAX_BIO_LEN as usize));
+    client.set_profile_bio(&user, &original);
+
+    client.set_max_bio_len(&admin, &8);
+    assert_eq!(client.get_max_bio_len(), 8);
+    assert_eq!(client.get_profile_bio(&user), Some(original));
+    assert_eq!(client.get_profile(&user).unwrap().username, username);
+
+    let accepted = String::from_str(&env, "abcdefgh");
+    client.set_profile_bio(&user, &accepted);
+    assert_eq!(client.get_profile_bio(&user), Some(accepted.clone()));
+    let oversized = String::from_str(&env, "abcdefghi");
+    assert!(client.try_set_profile_bio(&user, &oversized).is_err());
+    assert_eq!(client.get_profile_bio(&user), Some(accepted));
+    let profile = client.get_profile(&user).unwrap();
+    assert_eq!(profile.address, user);
+    assert_eq!(profile.username, username);
+    assert_eq!(profile.creator_token, token);
+}
+
+#[test]
 fn test_profile_count() {
     let env = Env::default();
     env.mock_all_auths();
@@ -1054,6 +1220,54 @@ fn test_get_post_returns_none_for_deleted_post() {
     // Verify it returns None and get_post_count is unchanged
     assert!(client.get_post(&post_id).is_none());
     assert_eq!(client.get_post_count(), 1);
+}
+
+#[test]
+fn test_batch_unfollow_preserves_other_edges() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = 100;
+        ledger.timestamp = 1_700_000_000;
+    });
+    env.mock_all_auths();
+    let (client, _, _) = setup_contract(&env);
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let carol = Address::generate(&env);
+    let retained = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    client.follow(&alice, &bob);
+    client.follow(&bob, &alice);
+    client.follow(&alice, &carol);
+    client.follow(&alice, &retained);
+    client.follow(&outsider, &retained);
+
+    let graph = |user: &Address| {
+        (
+            client.get_following(user, &0, &50),
+            client.get_followers(user, &0, &50),
+        )
+    };
+    let none = Vec::<Address>::new(&env);
+    let incoming = vec![&env, bob.clone()];
+    let outgoing = vec![&env, bob.clone(), carol.clone(), retained.clone()];
+    assert_eq!(graph(&alice), (outgoing, incoming.clone()));
+    let retained_before = graph(&retained);
+    let outsider_before = graph(&outsider);
+    assert_eq!(
+        retained_before.1,
+        vec![&env, alice.clone(), outsider.clone()]
+    );
+    assert_eq!(outsider_before.0, vec![&env, retained.clone()]);
+
+    client.batch_unfollow(&alice, &vec![&env, bob.clone(), carol.clone()]);
+
+    assert_eq!(graph(&alice), (vec![&env, retained.clone()], incoming));
+    assert_eq!(graph(&bob), (vec![&env, alice], none.clone()));
+    assert_eq!(graph(&carol), (none.clone(), none));
+    assert_eq!(graph(&retained), retained_before);
+    assert_eq!(graph(&outsider), outsider_before);
 }
 
 #[test]
@@ -1850,6 +2064,58 @@ fn test_report_post_uphold_with_slashing() {
 }
 
 #[test]
+fn test_post_reports_are_independent_by_reporter() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = 100;
+        ledger.timestamp = 1_700_000_000;
+    });
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let author = Address::generate(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    let token = setup_token(&env, &first);
+    StellarAssetClient::new(&env, &token).mint(&second, &500);
+    let creator_token = setup_token(&env, &author);
+    client.set_profile(&author, &String::from_str(&env, "author"), &creator_token);
+    let post = client.create_post(&author, &String::from_str(&env, "reported post"));
+
+    client.grant_role(&admin, &admin, &Role::Moderator);
+    let signer = Address::generate(&env);
+    let admins = vec![&env, admin.clone(), signer.clone()];
+    client.create_pool(&admin, &symbol_short!("mods"), &token, &admins, &1);
+
+    let reason_a = BytesN::from_array(&env, &[1; 32]);
+    let reason_b = BytesN::from_array(&env, &[2; 32]);
+    client.report_post(&first, &post, &token, &100, &reason_a);
+    assert_eq!(client.get_report_count(&post), 1);
+    assert!(client.get_report(&post, &second).is_none());
+    client.report_post(&second, &post, &token, &200, &reason_b);
+
+    let check = |first_status: ReportStatus| {
+        let a = client.get_report(&post, &first).unwrap();
+        assert_eq!(a.reporter, first);
+        assert_eq!(a.reason_hash, reason_a);
+        assert_eq!(a.stake_amount, 100);
+        assert_eq!(a.status, first_status);
+
+        let b = client.get_report(&post, &second).unwrap();
+        assert_eq!(b.reporter, second);
+        assert_eq!(b.reason_hash, reason_b);
+        assert_eq!(b.stake_amount, 200);
+        assert_eq!(b.status, ReportStatus::Pending);
+
+        // The count includes all filings, even after review.
+        assert_eq!(client.get_report_count(&post), 2);
+    };
+    check(ReportStatus::Pending);
+    let signers = vec![&env, signer];
+    client.review_report(&admin, &signers, &post, &first, &ReportStatus::Dismissed);
+    check(ReportStatus::Dismissed);
+}
+
+#[test]
 fn test_report_post_dismiss_slashes_reporter() {
     let env = Env::default();
     env.mock_all_auths();
@@ -2379,6 +2645,41 @@ fn test_upgrade_emits_contract_upgraded_event() {
     client.upgrade(&admin, &wasm_hash);
 
     assert!(env.events().all().events().len() > events_before);
+}
+
+#[test]
+fn test_isolated_role_revocation() {
+    let env = Env::default();
+    env.ledger().with_mut(|l| l.sequence_number = 100);
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let operator = Address::generate(&env);
+    let other = Address::generate(&env);
+    let check_roles = |moderator, pauser, other_pauser| {
+        assert_eq!(client.has_role(&operator, &Role::Moderator), moderator);
+        assert_eq!(client.has_role(&operator, &Role::Pauser), pauser);
+        assert_eq!(client.has_role(&other, &Role::Pauser), other_pauser);
+    };
+
+    check_roles(false, false, false);
+    client.grant_role(&admin, &other, &Role::Pauser);
+    check_roles(false, false, true);
+    client.grant_role(&admin, &operator, &Role::Moderator);
+    check_roles(true, false, true);
+    client.grant_role(&admin, &operator, &Role::Pauser);
+    check_roles(true, true, true);
+    client.pause(&operator);
+    assert!(client.is_paused());
+    client.unpause(&operator);
+    assert!(!client.is_paused());
+
+    client.revoke_role(&admin, &operator, &Role::Pauser);
+    check_roles(true, false, true);
+    assert!(client.try_pause(&operator).is_err());
+    assert!(!client.is_paused());
+    check_roles(true, false, true);
+    client.pause(&other);
+    assert!(client.is_paused());
 }
 
 #[test]
@@ -3834,6 +4135,41 @@ fn test_pool_admin_added_event() {
 }
 
 #[test]
+fn pool_removal_respects_the_active_threshold() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| ledger.sequence_number = 100);
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let token = setup_token(&env, &admin);
+    let pool = symbol_short!("policy");
+    let other = Address::generate(&env);
+    let both = vec![&env, admin.clone(), other.clone()];
+    let remaining = vec![&env, admin.clone()];
+    let recipient = Address::generate(&env);
+    client.create_pool(&admin, &pool, &token, &both, &2);
+    client.pool_deposit(&admin, &pool, &token, &100);
+
+    assert!(client.try_remove_pool_admin(&both, &pool, &other).is_err());
+    assert_eq!(client.get_pool_admins(&pool).unwrap(), both);
+    assert_eq!(client.get_pool(&pool).unwrap().threshold, 2);
+    assert!(client
+        .try_pool_withdraw(&remaining, &pool, &10, &recipient)
+        .is_err());
+    client.pool_withdraw(&both, &pool, &10, &recipient);
+
+    client.update_pool_threshold(&both, &pool, &1);
+    client.remove_pool_admin(&remaining, &pool, &other);
+    assert_eq!(client.get_pool_admins(&pool).unwrap(), remaining);
+    assert_eq!(client.get_pool(&pool).unwrap().threshold, 1);
+    assert!(client
+        .try_pool_withdraw(&vec![&env, other], &pool, &10, &recipient)
+        .is_err());
+    client.pool_withdraw(&remaining, &pool, &10, &recipient);
+    assert_eq!(client.get_pool(&pool).unwrap().balance, 80);
+    assert_eq!(TokenClient::new(&env, &token).balance(&recipient), 20);
+}
+
+#[test]
 fn test_pool_admin_removed_event() {
     let env = Env::default();
     env.mock_all_auths();
@@ -3946,6 +4282,41 @@ fn test_pool_non_admin_remove_admin_panics() {
     );
 
     client.remove_pool_admin(&vec![&env, outsider], &pool_id, &pool_admin);
+}
+
+#[test]
+fn test_pool_threshold_is_scoped_to_one_pool() {
+    use soroban_sdk::xdr::ToXdr;
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_sequence_number(100);
+    let (client, admin, _) = setup_contract(&env);
+    let token = setup_token(&env, &admin);
+    let signer = Address::generate(&env);
+    let admins = vec![&env, signer.clone(), Address::generate(&env)];
+    let flexible = symbol_short!("flexible");
+    let strict = symbol_short!("strict");
+    client.create_pool(&admin, &flexible, &token, &admins, &2);
+    client.create_pool(&admin, &strict, &token, &admins, &2);
+
+    let mut expected = client.get_pool(&flexible).unwrap();
+    let unchanged = client.get_pool(&strict).unwrap().to_xdr(&env);
+    client.update_pool_threshold(&admins, &flexible, &1);
+    expected.threshold = 1;
+    let snapshot = |id: &Symbol| client.get_pool(id).unwrap().to_xdr(&env);
+    assert_eq!(snapshot(&flexible), expected.clone().to_xdr(&env));
+    assert_eq!(snapshot(&strict), unchanged);
+
+    let single = vec![&env, signer];
+    let candidate = Address::generate(&env);
+    assert!(client
+        .try_add_pool_admin(&single, &strict, &candidate)
+        .is_err());
+    client.add_pool_admin(&single, &flexible, &candidate);
+    expected.admins.push_back(candidate);
+    assert_eq!(snapshot(&flexible), expected.to_xdr(&env));
+    assert_eq!(snapshot(&strict), unchanged);
 }
 
 #[test]
@@ -4744,6 +5115,39 @@ fn test_tip_cooldown_uses_typed_storage_key() {
 }
 
 #[test]
+fn test_mutual_blocks_clear_independently() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = 100;
+        ledger.timestamp = 1_700_000_000;
+    });
+    env.mock_all_auths();
+    let (client, _, _) = setup_contract(&env);
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let control = Address::generate(&env);
+
+    let check = |alice_blocks_bob: bool, bob_blocks_alice: bool| {
+        assert_eq!(client.is_blocked(&alice, &bob), alice_blocks_bob);
+        assert_eq!(client.is_blocked(&bob, &alice), bob_blocks_alice);
+        for user in [&alice, &bob] {
+            assert!(!client.is_blocked(user, &control));
+            assert!(!client.is_blocked(&control, user));
+        }
+    };
+
+    check(false, false);
+    client.block_user(&alice, &bob);
+    check(true, false);
+    client.block_user(&bob, &alice);
+    check(true, true);
+    client.unblock_user(&alice, &bob);
+    check(false, true);
+    client.unblock_user(&bob, &alice);
+    check(false, false);
+}
+
+#[test]
 fn test_block_event() {
     let env = Env::default();
     env.mock_all_auths();
@@ -4834,6 +5238,44 @@ fn setup_governance_with_pool(
     client.create_pool(&admin, &pool_id, &token, &pool_admins, &2);
 
     (client, admin, treasury, pool_id, pool_admins)
+}
+
+#[test]
+fn test_gov_execution_retry_preserves_completed_proposal() {
+    use soroban_sdk::xdr::ToXdr;
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_sequence_number(100);
+    let (client, admin, _) = setup_governance(&env);
+    let proposer = Address::generate(&env);
+    let token = Address::generate(&env);
+    client.set_profile(&proposer, &String::from_str(&env, "proposer"), &token);
+    let id = client.gov_propose(&proposer, &GovParameter::FeeBps, &500, &None);
+    client.gov_vote(&Address::generate(&env), &id, &true);
+
+    let proposal = client.gov_get_proposal(&id);
+    let vote_end = proposal.created_ledger + proposal.vote_window_ledgers;
+    env.ledger().set_sequence_number(vote_end + 1);
+    assert_eq!(client.gov_finalize(&id), GovStatus::Passed);
+    env.ledger()
+        .set_sequence_number(vote_end + proposal.time_lock_ledgers);
+    assert_eq!(client.get_fee_bps(), 0);
+    client.gov_execute(&admin, &id);
+    assert_eq!(env.events().all().events().len(), 1);
+    let fee = client.get_fee_bps();
+    let executed = client.gov_get_proposal(&id);
+    assert_eq!(fee, 500);
+    assert_eq!(executed.status, GovStatus::Executed);
+
+    assert!(client.try_gov_execute(&admin, &id).is_err());
+    // Read the retry's events before any getter starts a new invocation.
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(client.get_fee_bps(), fee);
+    assert_eq!(
+        client.gov_get_proposal(&id).to_xdr(&env),
+        executed.to_xdr(&env)
+    );
 }
 
 #[test]
@@ -5005,6 +5447,40 @@ fn test_gov_quorum_decay_allows_passage() {
     // 35% >= 30% → passes with decay
     client.gov_execute(&admin, &proposal_id);
     assert_eq!(client.get_fee_bps(), 200);
+}
+
+#[test]
+fn veto_requires_distinct_admins_and_only_changes_the_target() {
+    use soroban_sdk::xdr::ToXdr;
+
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| ledger.sequence_number = 100);
+    env.mock_all_auths();
+    let (client, _, _, pool, admins) = setup_governance_with_pool(&env);
+    let proposer = Address::generate(&env);
+    let token = client.get_pool(&pool).unwrap().token;
+    client.set_profile(&proposer, &String::from_str(&env, "alice"), &token);
+    let target = client.gov_propose(&proposer, &GovParameter::FeeBps, &500, &None);
+    let control = client.gov_propose(&proposer, &GovParameter::FeeBps, &400, &None);
+    let mut expected = client.gov_get_proposal(&target);
+    assert_eq!(expected.status, GovStatus::Active);
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = expected.created_ledger + expected.vote_window_ledgers;
+    });
+
+    // Compare every proposal field, including vote totals and timing snapshots.
+    let snapshot = |id| client.gov_get_proposal(&id).to_xdr(&env);
+    let untouched = snapshot(control);
+    let repeated = vec![&env, admins.get(0).unwrap(), admins.get(0).unwrap()];
+    assert_eq!(repeated.len(), admins.len());
+    assert!(client.try_gov_veto(&repeated, &pool, &target).is_err());
+    assert_eq!(snapshot(target), expected.clone().to_xdr(&env));
+    assert_eq!(snapshot(control), untouched);
+
+    client.gov_veto(&admins, &pool, &target);
+    expected.status = GovStatus::Vetoed;
+    assert_eq!(snapshot(target), expected.to_xdr(&env));
+    assert_eq!(snapshot(control), untouched);
 }
 
 #[test]
@@ -5264,6 +5740,66 @@ fn test_dm_key_storage_uses_typed_key() {
 }
 
 #[test]
+fn test_follow_graph_overlap_and_replay() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = 100;
+        ledger.timestamp = 1_700_000_000;
+    });
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let carol = Address::generate(&env);
+
+    env.as_contract(&client.address, || {
+        let storage = env.storage().persistent();
+        storage.set(
+            &StorageKey::Following(alice.clone()),
+            &vec![&env, bob.clone()],
+        );
+        storage.set(
+            &StorageKey::Followers(bob.clone()),
+            &vec![&env, alice.clone()],
+        );
+        storage.set(
+            &StorageKey::Following(carol.clone()),
+            &vec![&env, bob.clone()],
+        );
+    });
+
+    // Public pagination reads only the new indexes.
+    for user in [&alice, &bob, &carol] {
+        assert!(client.get_following(user, &0, &50).is_empty());
+        assert!(client.get_followers(user, &0, &50).is_empty());
+    }
+
+    let first = vec![&env, alice.clone(), bob.clone()];
+    let second = vec![&env, bob.clone(), carol.clone()];
+    let follows_bob = vec![&env, bob.clone()];
+    client.migrate_follow_graph(&admin, &first);
+    assert_eq!(client.get_following(&alice, &0, &50), follows_bob);
+    assert_eq!(
+        client.get_followers(&bob, &0, &50),
+        vec![&env, alice.clone()]
+    );
+    assert!(client.get_following(&carol, &0, &50).is_empty());
+
+    for batch in [&second, &first] {
+        client.migrate_follow_graph(&admin, batch);
+        assert_eq!(client.get_following(&alice, &0, &50), follows_bob);
+        assert_eq!(client.get_following(&carol, &0, &50), follows_bob);
+        let followers = client.get_followers(&bob, &0, &50);
+        assert_eq!(followers.len(), 2);
+        assert!(followers.iter().any(|user| user == alice));
+        assert!(followers.iter().any(|user| user == carol));
+        assert!(client.get_following(&bob, &0, &50).is_empty());
+        assert!(client.get_followers(&alice, &0, &50).is_empty());
+        assert!(client.get_followers(&carol, &0, &50).is_empty());
+    }
+}
+
+#[test]
 fn test_migrate_follow_graph_chunk_safe() {
     // Migration can be split across multiple calls.
     let env = Env::default();
@@ -5322,6 +5858,44 @@ fn test_migrate_follow_graph_rejects_oversized_batch() {
     }
 
     client.migrate_follow_graph(&admin, &users);
+}
+
+#[test]
+fn test_batch_follow_capacity_and_atomic_rejection() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = 100;
+        ledger.timestamp = 1_700_000_000;
+    });
+    env.mock_all_auths();
+    env.cost_estimate().budget().reset_unlimited();
+    let (client, _, _) = setup_contract(&env);
+    let follower = Address::generate(&env);
+    let mut targets = Vec::new(&env);
+    for _ in 0..50 {
+        targets.push_back(Address::generate(&env));
+    }
+
+    client.batch_follow(&follower, &targets);
+    assert_eq!(client.get_following(&follower, &0, &50), targets);
+    assert!(client.get_following(&follower, &50, &1).is_empty());
+    let expected = vec![&env, follower];
+    for target in targets.iter() {
+        assert_eq!(client.get_followers(&target, &0, &50), expected);
+    }
+
+    // Keep the existing edges as a baseline for the rejected caller.
+    let fresh = Address::generate(&env);
+    let extra = Address::generate(&env);
+    targets.push_back(extra.clone());
+    assert!(client.get_following(&fresh, &0, &50).is_empty());
+    assert!(client.get_followers(&extra, &0, &50).is_empty());
+    assert!(client.try_batch_follow(&fresh, &targets).is_err());
+    assert!(client.get_following(&fresh, &0, &50).is_empty());
+    for target in targets.iter().take(50) {
+        assert_eq!(client.get_followers(&target, &0, &50), expected);
+    }
+    assert!(client.get_followers(&extra, &0, &50).is_empty());
 }
 
 #[test]
@@ -6111,6 +6685,44 @@ fn test_like_post_second_call_is_no_op() {
 }
 
 #[test]
+fn batch_like_skips_missing_posts_but_rolls_back_on_zero() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| ledger.sequence_number = 100);
+    env.mock_all_auths();
+    let (client, _, _) = setup_contract(&env);
+    let author = Address::generate(&env);
+    let liker = Address::generate(&env);
+    let first = client.create_post(&author, &String::from_str(&env, "First"));
+    let second = client.create_post(&author, &String::from_str(&env, "Second"));
+    let missing = second + 1;
+
+    let check = |id, count| {
+        assert_eq!(client.get_like_count(&id), count);
+        assert_eq!(client.has_liked(&liker, &id), count != 0);
+    };
+
+    // Zero is invalid even after a valid like has been processed.
+    assert!(client
+        .try_batch_like(&liker, &vec![&env, first, 0])
+        .is_err());
+    check(first, 0);
+    check(second, 0);
+
+    // A missing positive ID is skipped and processing continues.
+    client.batch_like(&liker, &vec![&env, first, missing, second]);
+    check(first, 1);
+    check(missing, 0);
+    check(second, 1);
+
+    let control = Address::generate(&env);
+    client.batch_like(&control, &vec![&env, first, second]);
+    for id in [first, second] {
+        check(id, 2);
+        assert!(client.has_liked(&control, &id));
+    }
+}
+
+#[test]
 fn test_batch_like_deduplicates_duplicate_ids() {
     let env = Env::default();
     env.mock_all_auths();
@@ -6623,6 +7235,40 @@ fn test_like_post_bidirectional_block_liker_blocks_author() {
 // ── Issue #878: Ed25519 signature verification in update_credential_root ────
 
 #[test]
+fn test_credential_root_handover() {
+    let env = Env::default();
+    env.ledger().with_mut(|l| l.sequence_number = 100);
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let user = Address::generate(&env);
+    let first = credential_authority_signing_key(1);
+    let second = credential_authority_signing_key(2);
+    let original = BytesN::from_array(&env, &[11; 32]);
+    let replacement = BytesN::from_array(&env, &[22; 32]);
+    let rejected = BytesN::from_array(&env, &[33; 32]);
+
+    assert_eq!(client.get_credential_root(&user), None);
+    client.set_credential_authority(&admin, &credential_authority_pubkey(&env, &first));
+    assert_eq!(client.get_credential_root(&user), None);
+    let signature = sign_credential_root(&env, &first, &original);
+    client.update_credential_root(&user, &original, &signature);
+    assert_eq!(client.get_credential_root(&user), Some(original.clone()));
+
+    env.ledger().with_mut(|l| l.sequence_number = 101);
+    client.set_credential_authority(&admin, &credential_authority_pubkey(&env, &second));
+    assert_eq!(client.get_credential_root(&user), Some(original));
+    let signature = sign_credential_root(&env, &second, &replacement);
+    client.update_credential_root(&user, &replacement, &signature);
+    assert_eq!(client.get_credential_root(&user), Some(replacement.clone()));
+
+    let retired_signature = sign_credential_root(&env, &first, &rejected);
+    assert!(client
+        .try_update_credential_root(&user, &rejected, &retired_signature)
+        .is_err());
+    assert_eq!(client.get_credential_root(&user), Some(replacement));
+}
+
+#[test]
 fn test_set_credential_authority_by_admin_succeeds() {
     let env = Env::default();
     env.mock_all_auths();
@@ -6646,6 +7292,57 @@ fn test_set_credential_authority_by_non_admin_panics() {
     let pubkey = credential_authority_pubkey(&env, &signing_key);
 
     client.set_credential_authority(&outsider, &pubkey);
+}
+
+#[test]
+fn test_credential_proof_and_nullifier_lifecycle() {
+    let env = Env::default();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = 100;
+        ledger.timestamp = 1_700_000_000;
+    });
+    env.mock_all_auths();
+    let (client, admin, _) = setup_contract(&env);
+    let user = Address::generate(&env);
+    let key = credential_authority_signing_key(7);
+    client.set_credential_authority(&admin, &credential_authority_pubkey(&env, &key));
+
+    // Two leaves, with the smaller sibling first in the sorted SHA-256 input.
+    let leaf = BytesN::from_array(&env, &[2; 32]);
+    let proof = vec![&env, BytesN::from_array(&env, &[1; 32])];
+    let mut pair = [1u8; 64];
+    pair[32..].fill(2);
+    let root: BytesN<32> = env.crypto().sha256(&Bytes::from_slice(&env, &pair)).into();
+    let signature = sign_credential_root(&env, &key, &root);
+    client.update_credential_root(&user, &root, &signature);
+
+    let original = BytesN::from_array(&env, &[4; 32]);
+    let fresh = BytesN::from_array(&env, &[5; 32]);
+    let recorded = |nullifier: &BytesN<32>| {
+        env.as_contract(&client.address, || {
+            let key = StorageKey::NullifierSet(user.clone(), nullifier.clone());
+            env.storage().persistent().get::<_, bool>(&key)
+        })
+    };
+    assert_eq!(recorded(&original), None);
+    assert_eq!(recorded(&fresh), None);
+
+    // Success consumes only the original nullifier.
+    assert!(client.verify_credential(&user, &proof, &leaf, &original));
+    assert_eq!(recorded(&original), Some(true));
+    assert_eq!(recorded(&fresh), None);
+
+    // A fresh nullifier reaches proof validation and remains available on failure.
+    let altered = BytesN::from_array(&env, &[3; 32]);
+    assert!(!client.verify_credential(&user, &proof, &altered, &fresh));
+    assert_eq!(recorded(&original), Some(true));
+    assert_eq!(recorded(&fresh), None);
+
+    // Replay fails without clearing the marker or changing the signed root.
+    assert!(!client.verify_credential(&user, &proof, &leaf, &original));
+    assert_eq!(recorded(&original), Some(true));
+    assert_eq!(recorded(&fresh), None);
+    assert_eq!(client.get_credential_root(&user), Some(root));
 }
 
 #[test]
@@ -6841,6 +7538,41 @@ fn register_oracle(
 }
 
 // ── register_oracle tests ───────────────────────────────────────────────────
+
+#[test]
+fn test_signed_attestations_use_the_named_oracle_key() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(500);
+    let (client, admin, _) = setup_contract(&env);
+    let creator = Address::generate(&env);
+    let (start, end) = (400u64, 600u64);
+    let first = symbol_short!("first");
+    let second = symbol_short!("second");
+    let first_key = oracle_signing_key(1);
+    let second_key = oracle_signing_key(2);
+    register_oracle(&client, &admin, &first, &first_key, &env);
+    register_oracle(&client, &admin, &second, &second_key, &env);
+
+    for (name, alternate, key, views) in [
+        (&first, &second, &first_key, 7u8),
+        (&second, &first, &second_key, 9u8),
+    ] {
+        // CBOR map {"views": n}. Distinct counts give each report a fresh hash.
+        let report = Bytes::from_slice(&env, &[0xa1, 0x65, b'v', b'i', b'e', b'w', b's', views]);
+        let signature = sign_attestation(&env, key, &report);
+
+        // Check the mismatch before a successful submission consumes the hash.
+        assert!(client
+            .try_verify_analytics_attestation(
+                alternate, &report, &signature, &creator, &start, &end
+            )
+            .is_err());
+        assert!(
+            client.verify_analytics_attestation(name, &report, &signature, &creator, &start, &end,)
+        );
+    }
+}
 
 #[test]
 fn test_register_oracle_admin_success() {

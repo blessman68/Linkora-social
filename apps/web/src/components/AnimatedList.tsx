@@ -1,6 +1,7 @@
 "use client";
 
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useReducedMotion } from "@/hooks/useReducedMotion";
 
 type AnimatedListState = "entering" | "present" | "exiting";
 
@@ -31,11 +32,13 @@ export function AnimatedList({
   role,
   "aria-label": ariaLabel,
 }: AnimatedListProps) {
+  const prefersReducedMotion = useReducedMotion();
+
   const [renderedItems, setRenderedItems] = useState<AnimatedListItem[]>(() =>
     items.map((item) => ({
       key: getKey(item),
       item,
-      state: "present",
+      state: "present" as AnimatedListState,
     }))
   );
   const timeoutsRef = useRef<Map<string, number>>(new Map());
@@ -43,6 +46,23 @@ export function AnimatedList({
   const itemsByKey = useMemo(() => {
     return new Map(items.map((item) => [getKey(item), item]));
   }, [getKey, items]);
+
+  // When reduced motion is preferred, flush all pending timeouts and snap every
+  // item to its resting state immediately — entering → present, exiting removed.
+  useEffect(() => {
+    if (!prefersReducedMotion) return;
+
+    timeoutsRef.current.forEach((timeout) => window.clearTimeout(timeout));
+    timeoutsRef.current.clear();
+
+    setRenderedItems((current) =>
+      current
+        .filter((entry) => entry.state !== "exiting")
+        .map((entry) =>
+          entry.state === "entering" ? { ...entry, state: "present" } : entry
+        )
+    );
+  }, [prefersReducedMotion]);
 
   useEffect(() => {
     setRenderedItems((current) => {
@@ -62,12 +82,17 @@ export function AnimatedList({
         return {
           key,
           item,
-          state: "entering",
+          // Skip the enter animation when the user prefers reduced motion.
+          state: prefersReducedMotion ? ("present" as AnimatedListState) : ("entering" as AnimatedListState),
         };
       });
 
       current.forEach((entry) => {
         if (!itemsByKey.has(entry.key)) {
+          if (prefersReducedMotion) {
+            // Skip exit animation — do not push; the item is simply dropped.
+            return;
+          }
           nextEntries.push({
             ...entry,
             state: "exiting",
@@ -77,9 +102,13 @@ export function AnimatedList({
 
       return nextEntries;
     });
-  }, [getKey, items, itemsByKey]);
+  }, [getKey, items, itemsByKey, prefersReducedMotion]);
 
   useEffect(() => {
+    // No transition timers needed when motion is reduced — everything is already
+    // in its final state after the effect above.
+    if (prefersReducedMotion) return;
+
     renderedItems.forEach((entry) => {
       const existingTimeout = timeoutsRef.current.get(entry.key);
       if (existingTimeout) {
@@ -118,7 +147,7 @@ export function AnimatedList({
       timeoutsRef.current.forEach((timeout) => window.clearTimeout(timeout));
       timeoutsRef.current.clear();
     };
-  }, [durationMs, renderedItems]);
+  }, [durationMs, prefersReducedMotion, renderedItems]);
 
   return (
     <Component className={className} role={role} aria-label={ariaLabel}>
